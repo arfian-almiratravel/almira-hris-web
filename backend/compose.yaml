@@ -1,0 +1,81 @@
+name: almira-hris
+
+# Almira HRIS R1 local development stack.
+# Run every command with an explicit project name, e.g.:
+#   docker compose -p almira-hris -f backend/compose.yaml up -d
+# Do not reuse containers, volumes, or networks from other projects.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: almira-hris/app:8.4
+    # Keep the base image entrypoint: it dispatches `php`, `composer`, and
+    # `vendor/bin/...` commands correctly without per-command overrides.
+    command: ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]
+    working_dir: /var/www/html
+    # The bind mount is owned by the WSL user; running as that UID keeps
+    # Composer able to extract archives (chmod is not permitted for other
+    # owners on drvfs mounts).
+    user: "${ALMIRA_UID:-1000}:${ALMIRA_GID:-1000}"
+    volumes:
+      - ./:/var/www/html
+    ports:
+      - "127.0.0.1:8081:8000"
+    env_file:
+      - .env
+    environment:
+      HOME: /tmp
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-almira}
+      MYSQL_USER: ${DB_USERNAME:-almira}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in backend/.env}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in backend/.env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysqladmin ping -h 127.0.0.1 -u root --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    restart: "no"
+
+  node:
+    image: node:24-bookworm-slim
+    profiles:
+      - build
+    user: "${ALMIRA_UID:-1000}:${ALMIRA_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      HOME: /tmp
+    command: ["npm", "run", "build"]
+    restart: "no"
+
+  mailpit:
+    image: axllent/mailpit:latest
+    profiles:
+      - mail
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+    restart: "no"
+
+volumes:
+  mysql-data:
+
+networks:
+  default:
+    name: almira-hris_default

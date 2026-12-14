@@ -1,0 +1,384 @@
+openapi: 3.1.0
+info:
+  title: HRIS Reconstruction API — PROPOSED, not Talenta API
+  version: 0.1.0
+  description: >-
+    Partial design contract, not implemented. Laravel Sanctum mobile tokens;
+    tenant derived from active verified membership. Blade uses separate session/CSRF web routes.
+    Object authorization and field masks apply to every endpoint. No production target.
+servers:
+  - url: https://hris.example.invalid/api/v1
+security:
+  - sanctumBearer: []
+paths:
+  /employees:
+    get:
+      operationId: listEmployees
+      summary: Scoped employee directory; compensation is excluded
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema: {type: string, enum: [active, inactive, terminated]}
+      responses:
+        '200':
+          description: Scoped page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Employee'}}
+                  nextCursor: {type: [string, 'null']}
+        default: {$ref: '#/components/responses/Error'}
+  /employees/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getEmployee
+      responses:
+        '200':
+          description: Safe employee fields
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Employee'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: updateEmployee
+      description: HR permission required. If-Match version mandatory; immutable employee ID and tenant cannot be patched.
+      parameters:
+        - $ref: '#/components/parameters/Version'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                displayName: {type: string, minLength: 1, maxLength: 200}
+                orgUnitId: {type: string, format: uuid}
+                managerId: {type: [string, 'null'], format: uuid}
+      responses:
+        '200':
+          description: Updated employee and version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Employee'}
+        default: {$ref: '#/components/responses/Error'}
+  /attendance/events:
+    post:
+      operationId: createClockEvent
+      description: Employee identity comes from session. Client event ID deduplicates device retries. No direct corrections in this endpoint.
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [clientEventId, kind, occurredAt, workTimezone]
+              properties:
+                clientEventId: {type: string, format: uuid}
+                kind: {type: string, enum: [clock_in, clock_out]}
+                occurredAt: {type: string, format: date-time}
+                workTimezone: {type: string, maxLength: 64}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        default: {$ref: '#/components/responses/Error'}
+  /leave-requests:
+    get:
+      operationId: listLeaveRequests
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Authorized requests only
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/LeaveRequest'}}
+                  nextCursor: {type: [string, 'null']}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createLeaveDraft
+      description: Creates a draft for session employee; does not submit or debit balance.
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [accountId, startsOn, endsOn, quantity]
+              properties:
+                accountId: {type: string, format: uuid}
+                startsOn: {type: string, format: date}
+                endsOn: {type: string, format: date}
+                quantity: {$ref: '#/components/schemas/PositiveDecimal'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        default: {$ref: '#/components/responses/Error'}
+  /leave-requests/{id}/submit:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: submitLeaveRequest
+      description: Snapshot approval chain, validate policy and overlap. Draft to submitted only.
+      parameters:
+        - $ref: '#/components/parameters/Version'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      responses:
+        '200':
+          description: Submitted request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LeaveRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /leave-requests/{id}/decisions:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: decideLeaveRequest
+      description: Active approver only, never self-approval; final approval debits ledger atomically.
+      parameters:
+        - $ref: '#/components/parameters/Version'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision]
+              properties:
+                decision: {type: string, enum: [approved, rejected]}
+      responses:
+        '200':
+          description: Request state after decision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LeaveRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /payroll/runs:
+    post:
+      operationId: createPayrollRun
+      description: Payroll preparer only. Business-key dedup of normal pay period required.
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [periodStart, periodEnd, currency, policyVersion]
+              properties:
+                periodStart: {type: string, format: date}
+                periodEnd: {type: string, format: date}
+                currency: {type: string, pattern: '^[A-Z]{3}$'}
+                policyVersion: {type: string, minLength: 1, maxLength: 100}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        default: {$ref: '#/components/responses/Error'}
+  /payroll/runs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getPayrollRun
+      responses:
+        '200':
+          description: Privileged payroll metadata; no employee amounts in list metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PayrollRun'}
+        default: {$ref: '#/components/responses/Error'}
+  /payroll/runs/{id}/calculate:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: calculatePayroll
+      description: Freeze inputs, enqueue calculation. Does not finalize or transfer funds.
+      parameters:
+        - $ref: '#/components/parameters/Version'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /payroll/runs/{id}/finalize:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: finalizePayroll
+      description: Independent reviewer + MFA step-up; complete reviewed run only. No bank payment.
+      parameters:
+        - $ref: '#/components/parameters/Version'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      responses:
+        '200':
+          description: Immutable finalized run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PayrollRun'}
+        default: {$ref: '#/components/responses/Error'}
+  /reports:
+    post:
+      operationId: requestReport
+      description: Create scoped asynchronous report. No arbitrary query, SQL or object key accepted.
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [type, startsOn, endsOn]
+              properties:
+                type: {type: string, enum: [attendance_summary, leave_summary, payroll_summary]}
+                startsOn: {type: string, format: date}
+                endsOn: {type: string, format: date}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getJob
+      description: Owner or authorized supervisor only; no unrestricted worker stack trace.
+      responses:
+        '200':
+          description: Job lifecycle
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    sanctumBearer: {type: http, scheme: bearer, description: 'Sanctum device token, not JWT; Policies and permissions required'}
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    Cursor: {name: cursor, in: query, schema: {type: string, maxLength: 512}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 25}}
+    Version:
+      name: If-Match
+      in: header
+      required: true
+      description: Quoted version ETag, for example "3"; missing returns 428, mismatch 412.
+      schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+    Idempotency: {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+    Csrf: {name: X-CSRF-Token, in: header, required: false, description: 'Legacy cookie-route reference; not required for mobile bearer authentication', schema: {type: string, minLength: 16, maxLength: 256}}
+  responses:
+    Created:
+      description: Resource created; retry with same key returns original result
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, version]
+            properties:
+              id: {type: string, format: uuid}
+              version: {type: integer, minimum: 1}
+    Accepted:
+      description: Asynchronous work accepted; poll jobs endpoint
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    Error:
+      description: >-
+        400 malformed request; 401 no valid session; 403 insufficient permission;
+        404 absent or outside object scope; 409 invalid transition/idempotency conflict;
+        412 stale version; 422 business validation; 428 missing precondition;
+        429 rate limit with Retry-After; 500 generic server error. Never expose SQL or personal data.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+  schemas:
+    PositiveDecimal:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,4})?$'
+      description: Decimal string, must be strictly positive by business validation; never float arithmetic.
+    Employee:
+      type: object
+      additionalProperties: false
+      required: [id, employeeNumber, displayName, orgUnitId, status, version]
+      properties:
+        id: {type: string, format: uuid}
+        employeeNumber: {type: string}
+        displayName: {type: string}
+        orgUnitId: {type: string, format: uuid}
+        managerId: {type: [string, 'null'], format: uuid}
+        status: {type: string, enum: [active, inactive, terminated]}
+        version: {type: integer, minimum: 1}
+    LeaveRequest:
+      type: object
+      required: [id, employeeId, accountId, startsOn, endsOn, quantity, status, version]
+      properties:
+        id: {type: string, format: uuid}
+        employeeId: {type: string, format: uuid}
+        accountId: {type: string, format: uuid}
+        startsOn: {type: string, format: date}
+        endsOn: {type: string, format: date}
+        quantity: {$ref: '#/components/schemas/PositiveDecimal'}
+        status: {type: string, enum: [draft, submitted, approved, rejected, cancelled]}
+        version: {type: integer, minimum: 1}
+    PayrollRun:
+      type: object
+      required: [id, periodStart, periodEnd, currency, status, policyVersion, version]
+      properties:
+        id: {type: string, format: uuid}
+        periodStart: {type: string, format: date}
+        periodEnd: {type: string, format: date}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        status: {type: string, enum: [draft, calculating, review, finalized, failed]}
+        policyVersion: {type: string}
+        version: {type: integer, minimum: 1}
+    Job:
+      type: object
+      required: [id, status]
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [queued, running, succeeded, failed, expired]}
+        errorCode: {type: [string, 'null']}
+        expiresAt: {type: [string, 'null'], format: date-time}
+    Problem:
+      type: object
+      required: [type, title, status, code, requestId]
+      properties:
+        type: {type: string, format: uri}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        code: {type: string}
+        requestId: {type: string, format: uuid}
+        fieldErrors:
+          type: array
+          items:
+            type: object
+            required: [field, code]
+            properties:
+              field: {type: string}
+              code: {type: string}

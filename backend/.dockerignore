@@ -1,0 +1,17 @@
+# Build context hygiene: never bake secrets or dependencies into the image.
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+vendor
+node_modules
+public/build
+public/hot
+storage/logs/*
+storage/framework/cache/data/*
+storage/framework/sessions/*
+storage/framework/views/*
+.phpunit.result.cache
+.phpunit.cache
+coverage

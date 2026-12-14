@@ -1,0 +1,34 @@
+# Peta domain ekstensi — PROPOSED dari bukti UI
+
+Nama tabel di bawah adalah desain baru, bukan tabel aktual Talenta. Target aktif: migration Laravel pada MySQL; tenant_id, query scope, Policies, constraint/FK komposit yang sesuai dan permission per field wajib diterapkan. Forced RLS PostgreSQL bukan target aktif. Tabel ekstensi belum diimplementasikan. Lihat `10-approved-stack.md`.
+
+| Domain dan sumber UI | Entitas / atribut inti yang diusulkan | Relasi / constraint / workflow |
+|---|---|---|
+| Employment E02/E49 | employment_assignment(employee, branch, org, job, level, grade, class, effective_from/to); job_position; job_level; employment_contract(start/end/type) | History effective-dated nonoverlap; transfer tidak rewrite history; FK employee tenant sama |
+| Personal E38/E49 | employee_private(identity encrypted, birthdate/place, marital, contact, address); employee_education(type, institution, certificate_object, fee) | Field permission; encryption legal IDs; certificate private; no raw fields in directory DTO |
+| Payroll profile E49 | tax_profile(NPWP encrypted, PTKP, method, effective_dates); benefit_enrollment(program, NPP, JHT/JP/BPJS flags); bank_account(encrypted fields, currency) | Date-valid policy; independent review bank changes; no actual rates inferred |
+| Scheduling E09/E41 | shift(start local, end local, spans_next_day), break_rule, schedule_cycle(length_days), schedule_day, employee_schedule(effective dates) | Schedule/shift immutable versions; assignment overlaps forbidden; timezone explicit |
+| Overtime E10/E40 | overtime_policy, overtime_request(employee, date, minutes, break_minutes, compensation_type, status), overtime_rate_version | Minutes positive; approval snapshot; policy maximum/one-pending toggle versioned; payroll consumes approved only |
+| On-call E14 | oncall_category, oncall_assignment(employee, date, shift, status), oncall_activity | Unique business key per employee/window; clash policy configurable; activity append-only |
+| Reimbursement E15/E46 | reimbursement_policy(flags, limits, accrual_unit, effective), benefit_balance, claim(employee, amount, currency, description), claim_receipt, claim_approval, disbursement_reference | Claim approval reserves/debits allowance once; disbursement is separate controlled action; tax/payroll linkage snapshot |
+| Loans E16 | loan_agreement(principal, currency, interest_rule, effective_date), installment(due, principal, interest, outstanding), repayment | Sum principal schedule=agreement; decimal; approved deductions flow to payroll once; cancellation/reversal explicit |
+| Manpower E03 | planning_period, headcount_plan(org, job, current, proposed), requisition, requisition_approval | Plan version immutable after approval; unique line org/job/period; request headcount cannot silently exceed approved budget |
+| On/offboarding E04–E06 | onboarding_cycle(employee, template_version, state), task_assignment, invitation(expiry, token_hash), document_requirement, offboarding_case | Invitation token hashed, TTL, revoke; tasks status transitions; no email send without command; offboarding revokes access via reviewed workflow |
+| Assets E29/E50 | asset_category, asset(name≤60, number≤60, description≤200, purchase_date/price), asset_assignment(employee, from/to), attachment | Number tenant-unique; no overlapping active assignments; return history preserved; scan attachment |
+| Documents E27/E34 | folder, document(object_key, owner, classification, checksum), document_acl, template(version), generated_document, signature_envelope | Private access; template merge allowlist; signature external webhook verified/idempotent; no public file by default |
+| Project/time E25 | project, task(status, due_date), task_assignee, timesheet(employee, task, start/end), payroll_group | No overlapping time if policy disallows; approval before payroll; task status To do/In progress/In review/Done as observed UI labels |
+| Forms/custom fields E26/E45 | form_template(versioned JSON schema), form_submission(version, answers), custom_field_definition(type, edit_policy, visibility), employee_custom_value | Type validation server; explicit field permissions; schema versions retained; dynamic fields not arbitrary SQL identifiers |
+| Cost centers E21 | cost_center, employee_cost_allocation(effective_dates, percentage), gl_account, component_gl_mapping | Allocation sums 100% per employee/date; mapping version frozen at payroll finalization; tenant currency conventions |
+| Salary planning E22/E23 | salary_structure(period, method, component), salary_band(job_grade,min,max), compensation_plan(effective_date,status), plan_employee_change | min≤max, currency; approval transitions as UI Draft/Awaiting approval/Ready to push/Finalized/Rejected require business semantics confirmation |
+| Announcements E30 | announcement(category, audience_scope, publish_from/to), acknowledgement | Content sanitized; scheduled publish separate from draft; scope snapshot/revalidation |
+| Report builder E35/E49 | report_definition(name≤28, description≤120, type, owner), report_field(order, catalog_key), report_filter, schedule, run | Field catalog allowlist with permission; latest/daily/monthly; XLSX/CSV; schedule changes audited; no SQL text accepted |
+| Integration E36 | integration_connection(provider, secret_ref, state), external_mapping, webhook_event(idempotency_key, received), sync_cursor | Secret ref only; API masking by projection; badge active != healthy; signature/time/replay checks |
+
+## Pemetaan laporan ke model
+Personal → employee_private/contact/education; Employment → employee + employment_assignment/contracts/org/job; Payroll → compensation + tax_profile + bank_account + benefit_enrollment + payroll snapshots. Label Report Builder adalah kebutuhan data, bukan nama kolom produksi. “Previous net/PPh21” memerlukan historical payroll input dengan origin dan cut-off; tidak menaruh angka previous di master profile tanpa periode.
+
+## Roadmap kontrak modul lanjutan
+Gunakan pola `/v1/{resource}`, collection cursor, GET detail berscope, POST draft, PATCH If-Match, action endpoints submit/approve/reject/cancel yang idempotent. Jangan generic `setStatus` yang melewati state guard. Attachment metadata dan object upload memiliki lifecycle pending→scanned→available→expired. Semua report/export menjadi job. Webhook idempotent dengan signed timestamp; action terkait pembayaran/disbursement dipisahkan dari approval HR.
+
+## Prioritas implementasi
+P0 identity/tenancy/audit/organization/employee; P1 attendance/schedules/leave/approval; P2 compensation/payroll golden rules/reports; P3 reimbursement/loans/assets/onboarding/offboarding; P4 manpower/planning/custom forms/documents/integrations/project tracking. Urutan ini usulan delivery, bukan urutan menu Talenta. Go-live tiap tahap hanya jika acceptance modul tersebut dan data migration/reconciliation selesai.
