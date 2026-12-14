@@ -5,49 +5,55 @@
 @section('intro', 'Buat kata sandi baru. Tautan hanya dapat dipakai satu kali.')
 
 @section('content')
-    <form method="POST" action="{{ route('password.store') }}" class="flex flex-col gap-4" novalidate>
+    <form
+        method="POST"
+        action="{{ route('password.store') }}"
+        class="flex flex-col gap-[var(--space-4)]"
+        data-submit-guard
+        novalidate
+    >
         @csrf
 
         <input type="hidden" name="token" value="{{ $token }}">
 
-        <div class="form-field">
-            <label for="email">Email</label>
-            <input
-                id="email"
-                name="email"
-                type="email"
-                value="{{ old('email', $email) }}"
-                autocomplete="username"
-                required
-                aria-describedby="email-error"
-            >
-            <p id="email-error" class="form-error">{{ $errors->first('email') }}</p>
-        </div>
+        <x-form-field
+            label="Email"
+            name="email"
+            id="email"
+            type="email"
+            :value="old('email', $email)"
+            autocomplete="username"
+            required
+            :error="$errors->first('email')"
+        />
 
-        <div class="form-field">
-            <label for="password">Kata sandi baru</label>
-            <input
-                id="password"
-                name="password"
-                type="password"
-                autocomplete="new-password"
-                required
-                aria-describedby="password-error"
-            >
-            <p id="password-error" class="form-error">{{ $errors->first('password') }}</p>
-        </div>
+        <x-form-field
+            label="Kata sandi baru"
+            name="password"
+            id="password"
+            type="password"
+            autocomplete="new-password"
+            required
+            :error="$errors->first('password')"
+        />
 
-        <div class="form-field">
-            <label for="password_confirmation">Ulangi kata sandi baru</label>
-            <input
-                id="password_confirmation"
-                name="password_confirmation"
-                type="password"
-                autocomplete="new-password"
-                required
-            >
-        </div>
+        <x-form-field
+            label="Ulangi kata sandi baru"
+            name="password_confirmation"
+            id="password_confirmation"
+            type="password"
+            autocomplete="new-password"
+            required
+            :error="$errors->first('password_confirmation')"
+        />
 
-        <button type="submit" class="btn btn-primary">Simpan kata sandi</button>
+        <button type="submit" class="btn btn-primary btn-block">Simpan kata sandi</button>
     </form>
+
+    <div class="mt-[var(--space-4)] border-t border-[var(--border)] pt-[var(--space-4)] text-[0.875rem]">
+        <a
+            href="{{ route('login') }}"
+            class="font-medium text-[var(--text-primary)] underline underline-offset-2"
+        >Kembali ke halaman masuk</a>
+    </div>
 @endsection

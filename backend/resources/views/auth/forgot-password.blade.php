@@ -5,28 +5,34 @@
 @section('intro', 'Masukkan email akun Anda. Jika terdaftar, kami akan mengirim tautan reset yang berlaku 60 menit.')
 
 @section('content')
-    <form method="POST" action="{{ route('password.email') }}" class="flex flex-col gap-4" novalidate>
+    <form
+        method="POST"
+        action="{{ route('password.email') }}"
+        class="flex flex-col gap-[var(--space-4)]"
+        data-submit-guard
+        novalidate
+    >
         @csrf
 
-        <div class="form-field">
-            <label for="email">Email</label>
-            <input
-                id="email"
-                name="email"
-                type="email"
-                value="{{ old('email') }}"
-                autocomplete="username"
-                required
-                autofocus
-                aria-describedby="email-error"
-            >
-            <p id="email-error" class="form-error">{{ $errors->first('email') }}</p>
-        </div>
+        <x-form-field
+            label="Email"
+            name="email"
+            id="email"
+            type="email"
+            :value="old('email')"
+            autocomplete="username"
+            required
+            :error="$errors->first('email')"
+            :input-attributes="['autofocus' => true]"
+        />
 
-        <button type="submit" class="btn btn-primary">Kirim tautan reset</button>
+        <button type="submit" class="btn btn-primary btn-block">Kirim tautan reset</button>
     </form>
 
-    <p class="text-[0.875rem]">
-        <a href="{{ route('login') }}">Kembali ke halaman masuk</a>
-    </p>
+    <div class="mt-[var(--space-4)] border-t border-[var(--border)] pt-[var(--space-4)] text-[0.875rem]">
+        <a
+            href="{{ route('login') }}"
+            class="font-medium text-[var(--text-primary)] underline underline-offset-2"
+        >Kembali ke halaman masuk</a>
+    </div>
 @endsection
