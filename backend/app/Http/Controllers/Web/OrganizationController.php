@@ -23,17 +23,17 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\ViewErrorBag;
 use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
 
 /**
  * T11 organization hub/master screens (contract §1/§2.6/§3.9).
  *
- * The accepted FE slice delivered the master partials and a screen but
- * no dedicated production Blade page for master list/create/edit/structure/
- * statuses. Routes and contract-shaped data are implemented here; rendering
- * continues through the production organization hub until integration adds
- * those views (reported as an integration blocker, views are not edited here).
+ * Each route renders its own screen: the hub, the org tree, the read-only
+ * status enum list, and master list/create/edit. The shared partials
+ * (`master-table`, `master-form`, `org-tree`, `status-list`) carry the
+ * presentation; the controller only supplies contract-shaped arrays.
  */
 class OrganizationController extends Controller
 {
@@ -73,18 +73,16 @@ class OrganizationController extends Controller
         $includeArchived = $request->boolean('include_archived');
         $membership = $this->membership();
 
-        return view('organization.index', array_merge(
+        return view('organization.structure', array_merge(
             $this->shell($request, 'Struktur organisasi', 'organization', [
                 ['label' => 'Organisasi', 'href' => route('organization.index')],
                 ['label' => 'Struktur', 'href' => null],
             ]),
             [
-                'masters' => [],
                 'tree' => $this->organization->structure($includeArchived),
                 'include_archived' => $includeArchived,
                 'can' => ['manage' => TenantContext::can($membership, 'org.manage')],
-                'structureHref' => route('organization.structure'),
-                'statusesHref' => route('organization.statuses'),
+                'hubHref' => route('organization.index'),
             ],
         ));
     }
@@ -97,17 +95,15 @@ class OrganizationController extends Controller
 
         $membership = $this->membership();
 
-        return view('organization.index', array_merge(
+        return view('organization.statuses', array_merge(
             $this->shell($request, 'Status karyawan', 'organization', [
                 ['label' => 'Organisasi', 'href' => route('organization.index')],
                 ['label' => 'Status', 'href' => null],
             ]),
             [
-                'masters' => [],
                 'statuses' => $this->organization->statuses(),
                 'can' => ['manage' => TenantContext::can($membership, 'org.manage')],
-                'structureHref' => route('organization.structure'),
-                'statusesHref' => route('organization.statuses'),
+                'hubHref' => route('organization.index'),
             ],
         ));
     }
@@ -120,13 +116,17 @@ class OrganizationController extends Controller
 
         $data = $this->organization->paginate($master, $request->validated(), $this->membership());
 
-        return view('organization.index', array_merge(
+        return view('organization.masters.index', array_merge(
             $this->shell($request, (string) $data['master']['label'], 'organization', [
                 ['label' => 'Organisasi', 'href' => route('organization.index')],
                 ['label' => $data['master']['label'], 'href' => null],
             ]),
             $data,
-            ['masters' => [], 'structureHref' => route('organization.structure'), 'statusesHref' => route('organization.statuses')],
+            [
+                'hubHref' => route('organization.index'),
+                'filtersAction' => route('organization.masters.index', ['master' => $master]),
+                'listHref' => route('organization.masters.index', ['master' => $master]),
+            ],
         ));
     }
 
@@ -136,18 +136,19 @@ class OrganizationController extends Controller
             return $this->forbidden($request);
         }
 
-        return view('organization.index', array_merge(
-            $this->shell($request, 'Tambah master', 'organization', [
+        $data = $this->organization->formData($master, $this->membership());
+
+        return view('organization.masters.create', array_merge(
+            $this->shell($request, 'Tambah '.$data['master']['label'], 'organization', [
                 ['label' => 'Organisasi', 'href' => route('organization.index')],
-                ['label' => 'Tambah master', 'href' => null],
+                ['label' => $data['master']['label'], 'href' => route('organization.masters.index', ['master' => $master])],
+                ['label' => 'Tambah', 'href' => null],
             ]),
-            $this->organization->formData($master, $this->membership()),
+            $data,
             [
                 'old' => (array) $request->session()->getOldInput(),
                 'errors' => $this->formErrors($request),
-                'masters' => [],
-                'structureHref' => route('organization.structure'),
-                'statusesHref' => route('organization.statuses'),
+                'hubHref' => route('organization.index'),
             ],
         ));
     }
@@ -173,19 +174,20 @@ class OrganizationController extends Controller
             return $this->forbidden($request);
         }
 
-        return view('organization.index', array_merge(
-            $this->shell($request, 'Edit master', 'organization', [
+        $data = $this->organization->formData($master, $this->membership(), $model);
+        $data['record'] = $this->withEffectiveDates($master, $model, $data['record']);
+
+        return view('organization.masters.edit', array_merge(
+            $this->shell($request, 'Edit '.$data['master']['label'], 'organization', [
                 ['label' => 'Organisasi', 'href' => route('organization.index')],
-                ['label' => 'Edit master', 'href' => null],
+                ['label' => $data['master']['label'], 'href' => route('organization.masters.index', ['master' => $master])],
+                ['label' => 'Edit', 'href' => null],
             ]),
-            $this->organization->formData($master, $this->membership(), $model),
+            $data,
             [
                 'old' => (array) $request->session()->getOldInput(),
                 'errors' => $this->formErrors($request),
-                'usage_count' => 0,
-                'masters' => [],
-                'structureHref' => route('organization.structure'),
-                'statusesHref' => route('organization.statuses'),
+                'hubHref' => route('organization.index'),
             ],
         ));
     }
@@ -273,6 +275,28 @@ class OrganizationController extends Controller
 
             abort(404);
         }
+    }
+
+    /**
+     * Org-unit edit forms need the effective window so the date inputs are
+     * prefilled. The shared row shape does not include it, so add the values
+     * from the already-loaded model (never a query in the view).
+     *
+     * @param  array<string, mixed>|null  $record
+     * @return array<string, mixed>|null
+     */
+    private function withEffectiveDates(string $master, Model $model, ?array $record): ?array
+    {
+        if ($record === null || $master !== OrganizationService::ORG_UNITS) {
+            return $record;
+        }
+
+        foreach (['effective_from', 'effective_to'] as $field) {
+            $value = $model->getAttribute($field);
+            $record[$field] = $value !== null ? Carbon::parse($value)->toDateString() : null;
+        }
+
+        return $record;
     }
 
     private function recordDenied(?string $entityId = null): void

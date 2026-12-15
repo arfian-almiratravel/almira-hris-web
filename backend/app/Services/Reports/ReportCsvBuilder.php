@@ -15,17 +15,14 @@ use RuntimeException;
 final class ReportCsvBuilder
 {
     /**
+     * Stream a header + row chunks into an already-open file handle.
+     *
+     * @param  resource  $handle
      * @param  list<string>  $header
-     * @param  list<list<string|int|float>>  $rows
+     * @param  iterable<list<string|int|float>>  $rows
      */
-    public function build(array $header, array $rows): string
+    public function write($handle, array $header, iterable $rows): void
     {
-        $handle = fopen('php://temp', 'r+');
-
-        if ($handle === false) {
-            throw new RuntimeException('Tidak dapat membuat buffer CSV.');
-        }
-
         fputcsv($handle, array_map($this->sanitize(...), $header), ',', '"', '\\');
 
         foreach ($rows as $row) {
@@ -37,10 +34,28 @@ final class ReportCsvBuilder
                 '\\',
             );
         }
+    }
 
-        rewind($handle);
-        $contents = stream_get_contents($handle);
-        fclose($handle);
+    /**
+     * @param  list<string>  $header
+     * @param  list<list<string|int|float>>  $rows
+     */
+    public function build(array $header, array $rows): string
+    {
+        $handle = fopen('php://temp', 'r+');
+
+        if ($handle === false) {
+            throw new RuntimeException('Tidak dapat membuat buffer CSV.');
+        }
+
+        try {
+            $this->write($handle, $header, $rows);
+
+            rewind($handle);
+            $contents = stream_get_contents($handle);
+        } finally {
+            fclose($handle);
+        }
 
         if (! is_string($contents)) {
             throw new RuntimeException('Tidak dapat membaca buffer CSV.');

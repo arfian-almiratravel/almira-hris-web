@@ -31,7 +31,11 @@
         ];
 
         $filterAction = route('reports.attendance');
-        $resetHref = $filterAction;
+        // Reset must keep a valid, required date range or the follow-up GET 422s.
+        $resetHref = route('reports.attendance', [
+            'date_from' => $filters['date_from'] ?? now()->startOfMonth()->toDateString(),
+            'date_to' => $filters['date_to'] ?? now()->endOfMonth()->toDateString(),
+        ]);
         $reportsHref = $reportsHref ?? route('reports.index');
     @endphp
 

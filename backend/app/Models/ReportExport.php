@@ -23,6 +23,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $format
  * @property array<string, mixed> $filters
  * @property string $filters_hash
+ * @property string|null $active_key
  * @property string|null $requested_scope
  * @property string|null $requested_scope_hash
  * @property string $status
@@ -78,6 +79,7 @@ class ReportExport extends Model implements OwnedByMembership
         'format',
         'filters',
         'filters_hash',
+        'active_key',
         'requested_scope',
         'requested_scope_hash',
         'status',

@@ -121,7 +121,12 @@ class ReportController extends Controller
                 correlationId: $this->correlation($request),
                 ipAddress: $request->ip(),
                 userAgent: $request->userAgent(),
+                idempotencyKey: is_string($validated['idempotency_key'] ?? null)
+                    ? $validated['idempotency_key']
+                    : null,
             );
+        } catch (IdempotencyConflictException) {
+            return $this->conflict($request, 'Kunci idempotensi sudah dipakai untuk permintaan export lain.', route('reports.index'));
         } catch (ExportStateException $exception) {
             return $this->conflict($request, $exception->getMessage(), route('reports.index'));
         }
@@ -220,6 +225,8 @@ class ReportController extends Controller
         }, $file->original_name, [
             'Content-Type' => 'text/csv; charset=UTF-8',
             'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'no-store, private',
+            'Pragma' => 'no-cache',
         ]);
     }
 
@@ -231,6 +238,8 @@ class ReportController extends Controller
 
         $membership = $this->membership();
         $data = $this->reports->jobs($membership);
+        $data['permissionRevoked'] = false;
+        $data['exportExpired'] = false;
 
         $latest = ReportExport::query()->orderByDesc('created_at')->orderByDesc('id')->first();
 
@@ -242,6 +251,9 @@ class ReportController extends Controller
                 canRetry: $this->jobPolicy()->retry($request->user(), $latest),
                 metadataOnly: ! $this->reportPolicy()->viewExport($request->user(), $latest),
             );
+            // Single source: the export service decides revoked vs unavailable.
+            $data['permissionRevoked'] = (bool) ($data['export']['revoked'] ?? false);
+            $data['exportExpired'] = (bool) ($data['export']['expired'] ?? false);
         }
 
         return view('reports.jobs', array_merge(

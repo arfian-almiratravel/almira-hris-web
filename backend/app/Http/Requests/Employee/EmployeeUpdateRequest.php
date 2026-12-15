@@ -2,7 +2,6 @@
 
 namespace App\Http\Requests\Employee;
 
-use App\Domain\Employee\ManagerCycleGuard;
 use App\Domain\Employee\WizardRules;
 use App\Http\Requests\Employee\Concerns\RecordsDeniedAccess;
 use App\Models\Employee;
@@ -14,6 +13,22 @@ use Illuminate\Validation\Validator;
 class EmployeeUpdateRequest extends FormRequest
 {
     use RecordsDeniedAccess;
+
+    /** @var list<string> */
+    private const PRIVATE_FIELDS = [
+        'birth_date',
+        'birth_place',
+        'gender',
+        'marital_status',
+        'religion',
+        'nik',
+        'npwp',
+        'phone',
+        'personal_email',
+        'address',
+        'emergency_contact_name',
+        'emergency_contact_phone',
+    ];
 
     public function authorize(): bool
     {
@@ -41,14 +56,34 @@ class EmployeeUpdateRequest extends FormRequest
     public function rules(): array
     {
         $employee = $this->employee();
-
-        return array_merge(
-            WizardRules::personalRules(TenantContext::today()),
-            WizardRules::updateEmploymentRules(
-                TenantContext::today(),
-                $employee instanceof Employee ? $employee->id : '',
-            ),
+        $employment = WizardRules::updateEmploymentRules(
+            TenantContext::today(),
+            $employee instanceof Employee ? $employee->id : '',
         );
+
+        // The edit screen never changes assignment/history (contract §2.5/§3.5).
+        // Assignment transfer is a separate route/service, so org/job/level/grade
+        // and manager must not be required by the core/private update payload.
+        unset(
+            $employment['org_unit_id'],
+            $employment['job_position_id'],
+            $employment['job_level_id'],
+            $employment['grade_id'],
+            $employment['manager_employee_id'],
+        );
+
+        $personal = WizardRules::personalRules(TenantContext::today());
+
+        // A caller may manage employees without seeing private data. In that
+        // case private keys are not validated, so `validated()` omits them and
+        // the mutation service preserves the stored values instead of nulling.
+        if (! $employee instanceof Employee || ! $this->canWritePrivate($employee)) {
+            foreach (self::PRIVATE_FIELDS as $field) {
+                unset($personal[$field]);
+            }
+        }
+
+        return array_merge($personal, $employment);
     }
 
     /**
@@ -93,12 +128,6 @@ class EmployeeUpdateRequest extends FormRequest
             }
 
             $data = $validator->getData();
-            $managerId = $data['manager_employee_id'] ?? null;
-
-            if (is_string($managerId) && ManagerCycleGuard::wouldCycle($employee->id, $managerId)) {
-                $validator->errors()->add('manager_employee_id', 'Atasan tidak boleh membentuk siklus.');
-            }
-
             $status = (string) ($data['status'] ?? '');
             $reason = trim((string) ($data['reason'] ?? ''));
 
@@ -110,6 +139,13 @@ class EmployeeUpdateRequest extends FormRequest
                 $validator->errors()->add('end_date', 'Tanggal berakhir hanya untuk karyawan terminated.');
             }
         });
+    }
+
+    private function canWritePrivate(Employee $employee): bool
+    {
+        $user = $this->user();
+
+        return $user !== null && app(EmployeePolicy::class)->viewPrivate($user, $employee);
     }
 
     private function employee(): ?Employee

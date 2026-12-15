@@ -143,6 +143,52 @@
             </table>
         </div>
 
+        @php
+            $pagination = $table['pagination'] ?? null;
+        @endphp
+
+        @if (is_array($pagination) && (int) ($pagination['pages'] ?? 1) > 1)
+            @php
+                $currentPage = (int) ($pagination['page'] ?? 1);
+                $pages = (int) ($pagination['pages'] ?? 1);
+            @endphp
+            <nav class="pagination" aria-label="Navigasi halaman job">
+                <p class="m-0">
+                    Menampilkan <span class="font-semibold tabular">{{ $pagination['from'] ?? 0 }}–{{ $pagination['to'] ?? 0 }}</span>
+                    dari <span class="font-semibold tabular">{{ $pagination['total'] ?? 0 }}</span> job
+                </p>
+                <div class="pagination-pages">
+                    @if ($currentPage > 1)
+                        <a class="page-link" href="{{ request()->fullUrlWithQuery(['page' => $currentPage - 1]) }}" rel="prev" aria-label="Halaman sebelumnya">
+                            <x-icon name="chevron-left" :size="15" />
+                        </a>
+                    @else
+                        <span class="page-link" aria-disabled="true" aria-label="Halaman sebelumnya (tidak tersedia)">
+                            <x-icon name="chevron-left" :size="15" />
+                        </span>
+                    @endif
+
+                    @for ($i = 1; $i <= $pages; $i++)
+                        @if ($i === $currentPage)
+                            <span class="page-link" aria-current="page">{{ $i }}</span>
+                        @else
+                            <a class="page-link" href="{{ request()->fullUrlWithQuery(['page' => $i]) }}" aria-label="Halaman {{ $i }}">{{ $i }}</a>
+                        @endif
+                    @endfor
+
+                    @if ($currentPage < $pages)
+                        <a class="page-link" href="{{ request()->fullUrlWithQuery(['page' => $currentPage + 1]) }}" rel="next" aria-label="Halaman berikutnya">
+                            <x-icon name="chevron-right" :size="15" />
+                        </a>
+                    @else
+                        <span class="page-link" aria-disabled="true" aria-label="Halaman berikutnya (tidak tersedia)">
+                            <x-icon name="chevron-right" :size="15" />
+                        </span>
+                    @endif
+                </div>
+            </nav>
+        @endif
+
         <p class="border-t border-[var(--border)] px-4 py-3 text-[0.75rem] text-[var(--text-secondary)]">
             Retry hanya tersedia untuk job <span class="font-semibold">gagal</span> dan hanya Admin.
             Job antre/berjalan tidak dapat diulang. Replay retry idempoten: server mengembalikan 302 tanpa job atau file baru.

@@ -44,6 +44,8 @@
                 @csrf
                 <input type="hidden" name="report" value="{{ $report }}">
                 <input type="hidden" name="format" value="{{ $format }}">
+                {{-- One key per rendered form so a double click/retry replays the same export ledger entry. --}}
+                <input type="hidden" name="idempotency_key" value="{{ (string) \Illuminate\Support\Str::uuid() }}">
                 <button type="submit" class="btn btn-primary btn-sm">
                     <x-icon name="file" :size="16" />
                     Buat export CSV

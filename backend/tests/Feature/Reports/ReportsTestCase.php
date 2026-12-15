@@ -4,9 +4,13 @@ namespace Tests\Feature\Reports;
 
 use App\Models\AttendanceEvent;
 use App\Models\Employee;
+use App\Models\EmployeePrivate;
+use App\Models\EmploymentAssignment;
 use App\Models\FileObject;
+use App\Models\JobPosition;
 use App\Models\Membership;
 use App\Models\Notification;
+use App\Models\OrgUnit;
 use App\Models\ReportExport;
 use App\Models\ScheduleAssignment;
 use App\Models\Shift;
@@ -36,6 +40,50 @@ abstract class ReportsTestCase extends LeaveTestCase
         FileOwnerRegistry::register('report_export', ReportExport::class);
         NotificationOutboxHandlers::register();
         TenantContext::clear();
+    }
+
+    protected function makeOrgUnit(Tenant $tenant, string $name): OrgUnit
+    {
+        return TenantContext::runWithoutTenant(static fn (): OrgUnit => OrgUnit::factory()->create([
+            'tenant_id' => $tenant->id,
+            'name' => $name,
+        ]));
+    }
+
+    protected function assignToOrgUnit(
+        Tenant $tenant,
+        Employee $employee,
+        OrgUnit $orgUnit,
+        ?Employee $manager = null,
+    ): EmploymentAssignment {
+        return TenantContext::runWithoutTenant(static function () use ($tenant, $employee, $orgUnit, $manager): EmploymentAssignment {
+            $jobPosition = JobPosition::factory()->create(['tenant_id' => $tenant->id]);
+
+            return EmploymentAssignment::factory()->create([
+                'tenant_id' => $tenant->id,
+                'employee_id' => $employee->id,
+                'org_unit_id' => $orgUnit->id,
+                'job_position_id' => $jobPosition->id,
+                'job_level_id' => null,
+                'grade_id' => null,
+                'manager_employee_id' => $manager?->id,
+                'effective_from' => '2020-01-01',
+                'effective_to' => null,
+            ]);
+        });
+    }
+
+    /**
+     * @param  array<string, mixed>  $overrides
+     */
+    protected function makePrivateProfile(Tenant $tenant, Employee $employee, array $overrides = []): EmployeePrivate
+    {
+        return TenantContext::runWithoutTenant(function () use ($tenant, $employee, $overrides): EmployeePrivate {
+            return EmployeePrivate::factory()->create(array_merge([
+                'tenant_id' => $tenant->id,
+                'employee_id' => $employee->id,
+            ], $overrides));
+        });
     }
 
     protected function makeShift(Tenant $tenant, array $overrides = []): Shift

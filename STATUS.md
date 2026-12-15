@@ -1,7 +1,7 @@
 # STATUS — Almira HRIS Web R1
 
-Terakhir diperbarui: 2026-12-14
-Fokus saat ini: **T12/T13/T14-integration accepted; T15 findings pending**
+Terakhir diperbarui: 2026-12-15
+Fokus saat ini: **Semua task R1 accepted; release gates tersisa (UAT HR, MySQL negatif, migration fresh/upgrade, screenshot Dashboard)**
 
 ## Legend
 
@@ -33,12 +33,20 @@ Aturan: `docs/11-ui-first-parallel.md`. Task: `tasks/PH2.md`.
 
 | Fitur | Contract | FE | BE | Integration | Catatan |
 |---|---|---|---|---|---|
-| T11 Employee & Organization | **approved** | **accepted** | **accepted** | blocked | T11-BE backend accepted; sisa view gap edit/org + T09-Fix-T11 untuk integration |
+| T11 Employee & Organization | **approved** | **accepted** | **accepted** | **accepted** | T11-integration accepted: E2E W02/W03 + glue fix wizard error/old input; no fixture/preview; 78/737 targeted, SQLite full 487/5863, MySQL Employee 7/17, build PASS; reviewer no critical/high/medium |
 | T12 Approval | **accepted** | **accepted** | **accepted** | **accepted** | E2E real subject + fix; re-review PASS; MySQL concurrency 6/25; SQLite full 407/3220; build PASS |
 | T13 Attendance | **approved** | **accepted** | **accepted** | **accepted** | Fix lock UI + source filter (status dari semua event); re-review PASS; MySQL 8/30; build PASS |
 | T14 Leave | **approved** | **accepted** | **accepted** | **accepted** | Fix edit-prefill + draft-scoped guard; re-review PASS; MySQL 9/33; build PASS |
-| T15 Reports & Notifications | **approved** | **in review** | **in review** | blocked | QA final PASS tanpa critical/high; reviewer temuan dikonfirmasi: HIGH reset 422 + MEDIUM open-audit/pagination/duplicate-export/in-memory. Perbaiki dulu (HANDOFF). |
+| T15 Reports & Notifications | **approved** | **accepted** | **accepted** | **accepted** | FE/BE/integration accepted; E2E reports/jobs/notifications real data; no fixture/preview; 53/2091 (targeted), SQLite full 473/4134, MySQL Reports 8/34, build PASS; reviewer no critical/high |
 | T09-Fix-T11 | **accepted** | backend | T09, T11-FE | DataTable fullUrlWithQuery/sort_key; full 376/2669; Pint 381; PHPStan clean. |
+
+### Task baru (2026-12-14)
+
+| Task | Status | Dep | Catatan |
+|---|---|---|---|
+| T15-Fix-Review | **accepted** | T15-FE/BE review, T09-Fix | Reset 422, open-audit, duplicate-export guard (`active_key` unique + idempotency), chunked/streaming query, page-cap notice; SQLite 461/3763, MySQL Reports 8/34 (concurrency 3/11), build PASS; reviewer PASS |
+| T11-View-Gap | **accepted** | T11-BE, T11-FE, T09-Fix | Employee edit form + organization screens (structure/statuses/masters); private-field server authz fix; 64/428; reviewer PASS; T11-integration unblocked |
+| Dashboard-R1 | **accepted** | T11–T14 BE, integration | DashboardService role-aware (21/311, Pint/PHPStan clean), reviewer PASS; screenshot multi-viewport pending |
 
 ### Jalur paralel
 
@@ -62,18 +70,14 @@ Aturan: `docs/11-ui-first-parallel.md`. Task: `tasks/PH2.md`.
 
 ## Blocker aktif
 
-1. **T15-FE/T15-BE in review.** Reviewer (2x) konfirmasi temuan: HIGH reset 422;
-   MEDIUM open-audit bypass, notif/jobs pagination, duplicate-export race,
-   in-memory report query; LOW drift. Detail di `HANDOFF.md` §3a. Perbaikan
-   ditahan karena T15 read-only di wave ini — perlu keputusan pengguna.
-2. **T12/T13/T14-integration ACCEPTED** 2026-12-14: SQLite full 407/3220,
-   MySQL concurrency (Approval 6, Attendance 8, Leave 9, Reports 5) + Foundation
-   26/199, Pint 384, PHPStan clean, build PASS, re-review PASS.
-3. **T11-integration** menunggu view gap master organisasi dan halaman edit.
-4. **T15-integration** menunggu T15-FE/BE accepted (setelah fix findings).
-5. **A12** SLA/performa masih OPEN; T24 nanti, bukan blocker awal.
-6. **CI vendor, hosting, browser minimum** belum diputuskan.
-7. **Root `scripts/verify.ps1`** masih host/PowerShell; pipeline T04 ada di
+1. **T15 fully accepted 2026-12-15** (FE/BE/integration; reviewer no critical/high). Tidak ada temuan T15 terbuka.
+2. **T12/T13/T14-integration ACCEPTED** 2026-12-14 (SQLite 407/3220; MySQL; build).
+3. **T11-integration accepted 2026-12-15** (E2E W02/W03, wizard glue fix, no fixture/preview). Semua task implementasi/integrasi R1 accepted.
+4. **Dashboard-R1 ACCEPTED**, **T15-Fix-Review ACCEPTED** (2026-12-14). Bukti gabungan: SQLite **461/3763**, Pint 396, PHPStan clean, build PASS; MySQL Foundation 26/199, Employee 7/17, Authorization 6/14, Reports 8/34 (concurrency 3/11). Residual: screenshot multi-viewport Dashboard belum; low audit changedFields privat (T11), docblock orphan (T15).
+5. **T15 fully accepted** (FE/BE/integration 2026-12-15, reviewer no critical/high). Next: **T11-integration** (ready) + release gates (UAT HR, MySQL negative, migration fresh/upgrade).
+6. **A12** SLA/performa masih OPEN; T24 nanti, bukan blocker awal.
+7. **CI vendor, hosting, browser minimum** belum diputuskan.
+8. **Root `scripts/verify.ps1`** masih host/PowerShell; pipeline T04 ada di
    `backend/scripts/verify.sh`.
 
 ## Evidence sesi 2026-12-11
@@ -124,7 +128,13 @@ Aturan: `docs/11-ui-first-parallel.md`. Task: `tasks/PH2.md`.
 
 - T09-Fix-T11 accepted: DataTable sort/pagination fullUrlWithQuery, sort_key presenters, T11+T12 query preservation tests; full 376/2669, Pint 381, PHPStan clean.
 - T12/T13/T14-integration **accepted 2026-12-14**: approval E2E real subject, attendance lock+source filter, leave prefill+draft-scoped guard; 2 putaran fix; SQLite full 407/3220; MySQL concurrency Approval 6/25, Attendance 8/30, Leave 9/33, Reports 5/23, Foundation 26/199; Pint 384; PHPStan clean; `npm run build` PASS.
-- T15-FE masih in review: `ReportUiTest` production sudah ada; preview dihapus permanen dan **bukan** syarat acceptance. T15-BE menunggu perbaikan findings (HIGH reset 422 dll.).
+- Dashboard-R1 **accepted**: role-aware `/app` (KPI/aksi/hari ini/cuti/aktivitas), permission-gated, tenant fail-closed, no PII; 21/311.
+- T15-Fix-Review **accepted**: reset 422, open-audit, duplicate-export `active_key` unique + idempotency, chunked/streaming query, page-cap notice; MySQL concurrency 3/11.
+- T11-View-Gap **accepted**: employee edit form + organization screens; private-field server authz; 64/428.
+- T15-integration **accepted** 2026-12-15: reports/jobs/notifications E2E real data, no fixture/preview; revocation/expiry/scan, job states, retry idempotent/409, notif read/open audit; targeted 53/2091, SQLite full 473/4134, MySQL Reports 8/34, build PASS; reviewer no critical/high (2 medium test-rigor fixed).
+- T11-integration **accepted** 2026-12-15: E2E W02/W03 real DB (wizard 4-step/duplicate/masking/assignment/archive/invitation, cross-tenant 404, role 403, stale 409; organization hub/structure/statuses/masters+negatives); glue fix `wizardView` (error bag + old input + invite_now checkbox + escaping); no fixture/preview; 78/737 targeted, SQLite full 487/5863, Pint 402, PHPStan clean, MySQL Foundation 26/199 + Employee 7/17 + Authorization 6/14 + Reports 8/34, build PASS; reviewer no critical/high/medium.
+- Konsolidasi pasca-tiga-task: SQLite full **461/3763**, Pint 396, PHPStan clean, build PASS; MySQL Foundation 26/199, Employee 7/17, Authorization 6/14, Reports 8/34.
+- T15 fully accepted 2026-12-15 (FE/BE/integration; lihat bukti T15-integration di atas).
 
 Lihat `docs/01-decisions.md`, `docs/03-data-dictionary.md`,
 `docs/04-acceptance.md`, `docs/09-docker.md`, `docs/10-decision-brief.md`, dan

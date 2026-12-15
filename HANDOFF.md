@@ -355,24 +355,119 @@ Fix round 2 (T13 status-from-all-events, T14 draft-scoped guard) berjalan.
 
 Catatan: project `phpstan.neon` paths = `app,routes,database` (tests TIDAK termasuk gate). Temuan PHPStan di tests/Feature/Leave (`LeavePolicyBalanceTest.php:197`, `LeaveTestCase.php:249`) hanya muncul bila tests dianalisis eksplisit — bukan gate, catat untuk cleanup opsional.
 
+### T15-Fix-Review (2026-12-14) — fix selesai, QA/MySQL pending
+
+Worker backend menyelesaikan T15 findings: reset 422 (attendance/leave), open-audit
+(`notifications.open`), duplicate-export guard (migration baru
+`2026_12_14_000026_add_active_key_to_report_exports_table.php`: `active_key` CHAR(64)
+nullable unique + `IdempotencyService` operation `reports.export.request`,
+forward `idempotency_key`), pagination notif/jobs (`fullUrlWithQuery`), attendance
+query chunked (ATTENDANCE_CHUNK=100 + windowed page, CSV all-rows chunked),
+`permissionRevoked` diturunkan dari service. Drift `x-t15` di-skip (tak ada
+referensi; pakai T09). Targeted suite 36/226, Pint 9 files, PHPStan clean.
+
+Belum dijalankan: MySQL concurrency `tests/Integration/Reports/ReportExportConcurrencyMySqlTest.php`
++ benchmark 10k (dicatat untuk orchestrator/T24). QA/reviewer final belum.
+
+### Dashboard-R1 (2026-12-14) — impl selesai, reviewer pending
+
+DashboardService role-aware (HR/Admin tenant-wide, Manager direct report, Employee
+self, Auditor aggregate/audit), widget permission-gated, tenant fail-closed, no PII,
+notifikasi query model langsung. Tests 14/149, Pint/PHPStan clean. Tidak ada
+migration/route/shared edit.
+
+**Sudah diperbaiki:** `tests/Feature/Http/DashboardTest.php` kini seed Admin ber-role
++ data, assert tidak menyentuh `employee_private`, query tabel domain wajib
+membawa `tenant_id` (regex lintas dialek), dan scan semua `dashboard/partials/**`.
+Screenshot 390/768/desktop **belum** dibuat (residual).
+
+### Hasil tiga task (2026-12-14) — accepted
+
+**Dashboard-R1 accepted**: `/app` role-aware (HR/Admin tenant-wide, Manager
+direct report, Employee self, Auditor aggregate/audit), widget permission-gated,
+tenant fail-closed, no PII, delegasi per-fitur. Fix round menutup self-scope
+leak (HIGH) + Manager-without-direct-report + filter cancelled + regex dialek.
+Tests 21/311. Reviewer PASS. Residual: screenshot multi-viewport belum.
+
+**T15-Fix-Review accepted**: reset 422, `notifications.open` audit, duplicate
+export guard (`active_key` unique + `IdempotencyService`, migration
+`2026_12_14_000026`), chunked + streaming CSV dengan k-way merge urutan global,
+page-cap notice, `config/reports.php`. Reviewer final PASS (low/info saja).
+MySQL concurrency 3/11 (harness diperbaiki: Queue::fake + READ COMMITTED +
+beforeExecuting; guard produksi tak berubah).
+
+**T11-View-Gap accepted**: `employees/edit.blade.php` form (version/optimistic
+lock, error ringkasan, no payroll) + organization struktur/statuses/masters
+screens (partial tak orphan). Security fix: field privat hanya ditulis bila
+`EmployeePolicy::viewPrivate` (server-side), `ConflictException` → 409.
+Tests 64/428. Reviewer PASS (low: audit changedFields bisa menyesatkan; copy
+notice; normalisasi mati).
+
+**Konsolidasi pasca-tiga-task**: SQLite full **461/3763**, Pint 396, PHPStan
+clean, `npm run build` PASS; MySQL Foundation 26/199, Employee 7/17,
+Authorization 6/14, Reports 8/34.
+
+**Next:** `T11-integration` sekarang **ready** (view gap tertutup). T15 fully
+accepted (lihat di bawah). Screenshot Dashboard multi-viewport belum.
+
+### T15-integration (2026-12-15) — accepted
+
+FE/BE sign-off accepted lalu T15-integration dijalankan. Worker backend: tidak ada
+perubahan produksi diperlukan — grep `preview|mock|fixture|dummy|data-preview|sample`
+di routes/controllers/services/requests/policy/views reports+notifications = **0**;
+route produksi lengkap (8 reports: index/attendance/leave/jobs/exports.show/download/store/jobs.retry;
+4 notifications: index/open/read/read-all); **0 preview route**. Tambah E2E real-DB:
+`ReportFilterE2ETest`, `ReportMaskingAccessE2ETest`, `ReportDownloadSecurityE2ETest`,
+`ReportJobStateE2ETest` + `NotificationTest` audit. Coverage: empty/filled, filter
+date/branch/status, forbidden fields (NIK/NPWP/salary/payroll) di HTML/JSON/CSV,
+cross-tenant 404/403, HR vs Auditor, permission dicabut sebelum download + audit,
+link expired 410, scan pending/rejected 403, job 4-state render, retry Admin-only
+idempotent/409 (idempotency-conflict branch diuji via export failed kedua), notif
+read/read-all/open audit. Reviewer: no critical/high; 2 medium test-rigor fixed
+(masking recursive key denylist; idempotency-conflict branch). E2E SQLite-only;
+MySQL Reports integration (8/34) dijalankan terpisah. **T15 accepted 2026-12-15.**
+
+### T11-integration (2026-12-15) — accepted
+
+Worker backend menemukan & memperbaiki 1 bug glue nyata: `EmployeeController::wizardView()`
+mengirim `errors => []` yang menimpa `ViewErrorBag` (error wizard tak pernah tampil)
+dan `old` tidak mengambil old input sesi. Fix: baca error bag sesi ke map
+field→messages, merge old input allowlist, paksa `invite_now` dari old input
+(checkbox unchecked pada step-3 gagal), plus test escaping metacharacter. Tambah
+E2E `EmployeeEndToEndTest` (10 test) + `OrganizationEndToEndTest` (5 test): wizard
+4-step valid/invalid + old input, duplicate employee_number per tenant, masking
+per role, assignment/archive/invitation, cross-tenant 404, role 403, stale 409,
+organization hub/structure/statuses/masters CRUD/archive + negatif. No
+fixture/mock/preview di produksi; route tetap; tidak ada view/route/request diubah
+selain glue wizard. Targeted Employee+Organization 78/737 (Employee 56/564 setelah
+low fix), SQLite full 487/5863, Pint 402, PHPStan clean, build PASS, MySQL
+Foundation 26/199 + Employee 7/17 + Authorization 6/14 + Reports 8/34. Reviewer no
+critical/high/medium (low checkbox + escaping fixed). **T11-integration accepted.**
+
+**Sisa release:** UAT HR cuti/absensi, test negatif MySQL (eksekusi gate),
+migration fresh/upgrade, screenshot Dashboard multi-viewport. Semua task
+implementasi/integrasi R1 sudah accepted.
+
 ## 3b. Aksi berikutnya
 
 0. **Gelombang integration T12/T13/T14 — SELESAI & ACCEPTED 2026-12-14.**
-   3 worker paralel (approval/attendance/leave), lalu QA + reviewer per fitur,
-   2 putaran fix, MySQL concurrency + build. `routes/web.php`/shared/T15 tetap
-   dibekukan selama wave.
-1. **T15 findings** — perbaiki temuan reviewer (HIGH reset 422; MEDIUM open-audit,
-   notif/jobs pagination, duplicate-export guard, in-memory query), perluas
-   `ReportUiTest`, lalu QA/reviewer final; T15 tetap `in review` sampai PASS.
-   T15 read-only di wave T12–T14; perbaikan menunggu keputusan pengguna.
-2. **MySQL catatan:** `backend/phpunit.mysql.xml` hanya testsuite Foundation —
-   `Approval/Attendance/Leave/Reports` dijalankan eksplisit (sudah lulus). Bila
-   ingin otomatis, perluas testsuite (orchestrator).
-3. **T11-integration** setelah view gap master organisasi + halaman edit selesai.
-4. **T15-integration** setelah T15-FE dan T15-BE accepted.
-5. Jangan paralelkan T05/T06/T07; schema/auth/Policy berurutan.
-6. Aturan split dan ownership: `docs/11-ui-first-parallel.md`; task:
-   `tasks/PH2.md`, `tasks/T09-Fix-T11.md`, dan
+1. **T15-Fix-Review — ACCEPTED 2026-12-14** (reset 422, open-audit,
+   duplicate-export `active_key` unique + idempotency + MySQL concurrency,
+   chunked/streaming query + page-cap notice, pagination). Reviewer final PASS.
+2. **T11-View-Gap — ACCEPTED 2026-12-14**: employee edit form + organization
+   screens + private-field server authz. `T11-integration` kini **ready**.
+3. **Dashboard-R1 — ACCEPTED 2026-12-14**: role-aware home. Residual: screenshot
+   multi-viewport belum.
+4. **T11-integration accepted 2026-12-15** (E2E W02/W03 + wizard glue fix).
+
+5. Sisa release: UAT HR cuti/absensi, test negatif MySQL (eksekusi gate),
+   migration fresh/upgrade, screenshot Dashboard multi-viewport.
+6. **MySQL catatan:** `phpunit.mysql.xml` hanya testsuite Foundation;
+   `Foundation/Employee/Authorization/Reports` dijalankan eksplisit (lulus).
+7. Jangan paralelkan T05/T06/T07; schema/auth/Policy berurutan.
+8. Aturan split dan ownership: `docs/11-ui-first-parallel.md`; task:
+   `tasks/PH2.md`, `tasks/T09-Fix-T11.md`, `tasks/T15-Fix-Review.md`,
+   `tasks/T11-View-Gap.md`, `tasks/Dashboard-R1.md`, dan
    `tasks/Txx-{contract,FE,BE,integration}.md`.
 
 ## 4. Status keputusan

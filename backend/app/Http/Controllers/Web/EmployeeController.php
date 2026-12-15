@@ -341,11 +341,57 @@ class EmployeeController extends Controller
             return $this->forbidden($request);
         }
 
-        // The dedicated edit Blade screen is not part of the accepted FE slice
-        // (T11-FE delivered directory/detail/wizard only). The controller still
-        // exposes the contract data here; integration must add the view without
-        // changing this route. Reported as an integration blocker.
-        return $this->show($request, $employee->id);
+        $membership = $this->membership();
+        $viewPrivate = $policy->viewPrivate($request->user(), $employee);
+        $currentAssignment = $this->presenter->currentAssignment($employee);
+        $account = $this->canViewAccount($membership, $employee) ? $this->presenter->account($employee) : null;
+        $errorBag = $request->session()->get('errors');
+        $formErrors = $errorBag instanceof ViewErrorBag
+            ? $errorBag->getBag('default')->getMessages()
+            : [];
+
+        if ($viewPrivate) {
+            $this->recordPrivateAccess($employee);
+        }
+
+        $version = (int) $employee->version;
+
+        $data = [
+            'employee' => $this->presenter->detail($employee, $membership, $viewPrivate, false),
+            'account' => $account,
+            'currentAssignment' => $currentAssignment,
+            'orgRefs' => $this->reference->orgRefs($employee->id),
+            'optionSets' => $this->reference->optionSets(),
+            'statusOptions' => $this->reference->statusOptions(false),
+            // Contract §2.5: the canonical optimistic-lock version is top-level.
+            // The employee DTO carries the same value; the form reads this key.
+            'version' => $version,
+            'view_private' => $viewPrivate,
+            'can' => [
+                'update' => true,
+                'invite' => $policy->invite($request->user(), $employee),
+                'assign' => $policy->assign($request->user(), $employee),
+            ],
+            'errors' => $formErrors,
+            'old' => (array) $request->session()->getOldInput(),
+            'statusChangeReasonRequired' => true,
+            'forms' => [
+                'edit' => [
+                    'version' => $version,
+                    'action' => route('employees.update', $employee),
+                    'cancelHref' => route('employees.show', $employee),
+                ],
+            ],
+        ];
+
+        return view('employees.edit', array_merge(
+            $this->shell($request, 'Edit '.$employee->full_name, 'employees', [
+                ['label' => 'Karyawan', 'href' => route('employees.index')],
+                ['label' => $employee->full_name, 'href' => route('employees.show', $employee)],
+                ['label' => 'Edit', 'href' => null],
+            ]),
+            $data,
+        ));
     }
 
     public function update(EmployeeUpdateRequest $request, string $employee): RedirectResponse|SymfonyResponse
@@ -360,6 +406,10 @@ class EmployeeController extends Controller
             $updated = $this->mutations->update($employee, $request->validated(), $this->membership());
         } catch (StaleVersionException $exception) {
             return $this->stale($request, $exception);
+        } catch (ConflictException $exception) {
+            // A GET edit followed by a concurrent archive/termination reaches the
+            // service with a now-terminated target: render 409, never a 500.
+            return $this->conflict($request, $exception);
         }
 
         return redirect()
@@ -456,6 +506,45 @@ class EmployeeController extends Controller
     private function wizardView(Request $request, int $step, array $draft, string $title): View
     {
         $data = $this->wizard->viewData($this->membership(), $step, $draft);
+
+        // The view treats `errors` as a plain field => messages map. Passing
+        // the empty placeholder from viewData would override Laravel's shared
+        // ViewErrorBag, hiding validation errors and the error summary.
+        $errorBag = $request->session()->get('errors');
+        $data['errors'] = $errorBag instanceof ViewErrorBag
+            ? $errorBag->getBag('default')->getMessages()
+            : [];
+
+        // Preserve failed input on top of the saved draft so a validation error
+        // redisplay keeps what the user just typed without dropping step data.
+        $oldInput = (array) $request->session()->getOldInput();
+
+        if ($oldInput !== []) {
+            $allowed = [
+                'full_name', 'birth_date', 'birth_place', 'gender', 'marital_status', 'religion',
+                'nik', 'npwp', 'phone', 'personal_email', 'address',
+                'emergency_contact_name', 'emergency_contact_phone',
+                'employee_number', 'join_date', 'status', 'org_unit_id', 'job_position_id',
+                'job_level_id', 'grade_id', 'manager_employee_id', 'effective_from', 'effective_to',
+                'login_email', 'invite_now', 'role',
+            ];
+
+            $merged = array_merge(
+                (array) ($draft['data'] ?? []),
+                array_intersect_key($oldInput, array_flip($allowed)),
+            );
+
+            // An unchecked checkbox sends no key. Merge from the saved draft
+            // would revive an earlier `invite_now=true`, so when the failed
+            // input belongs to step 3 the absence of the key must mean false.
+            if (array_key_exists('login_email', $oldInput)
+                || array_key_exists('invite_now', $oldInput)
+                || array_key_exists('role', $oldInput)) {
+                $merged['invite_now'] = filter_var($oldInput['invite_now'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            }
+
+            $data['old'] = $merged;
+        }
 
         return view('employees.create', array_merge(
             $this->shell($request, $title, 'employees', [

@@ -29,7 +29,10 @@
         ];
 
         $filterAction = route('reports.leave');
-        $resetHref = $filterAction;
+        // Reset carries the required year; a bare route 422s on missing year.
+        $resetHref = route('reports.leave', [
+            'year' => $filters['year'] ?? now()->year,
+        ]);
         $reportsHref = $reportsHref ?? route('reports.index');
     @endphp
 

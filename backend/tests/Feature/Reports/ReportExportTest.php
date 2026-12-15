@@ -12,6 +12,7 @@ use App\Models\ReportExport;
 use App\Models\TenantContext;
 use App\Services\Outbox\OutboxService;
 use App\Services\Reports\ReportExportService;
+use App\Services\Reports\ReportFilters;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Queue;
@@ -102,6 +103,7 @@ class ReportExportTest extends ReportsTestCase
         $this->assertStringNotContainsString('reason', $content);
 
         $response = $this->get(route('reports.exports.download', $export))->assertOk();
+        $this->assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'));
         $this->assertStringContainsString('employee_number,employee_name', $response->streamedContent());
     }
 
@@ -426,5 +428,271 @@ class ReportExportTest extends ReportsTestCase
         $this->assertSame($export->correlation_id, $audit->correlation_id);
         $this->assertSame('report_export', $audit->entity_type);
         $this->assertSame($export->id, $audit->entity_id);
+    }
+
+    public function test_duplicate_export_requests_without_a_key_collapse_to_one_active_export(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+        $this->loginAs($user, $membership, $tenant);
+
+        $route = route('reports.exports.store', array_merge(
+            ['report' => ReportExport::TYPE_ATTENDANCE],
+            $this->monthQuery(),
+        ));
+        $payload = ['report' => ReportExport::TYPE_ATTENDANCE, 'format' => 'csv'];
+
+        $this->post($route, $payload)->assertRedirect();
+        $export = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->firstOrFail());
+
+        $this->post($route, $payload)->assertRedirect(route('reports.exports.show', $export));
+
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => ReportExport::query()->withoutGlobalScopes()->count()));
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => OutboxEvent::query()->withoutGlobalScopes()
+            ->where('event_type', ReportExportService::EVENT_REQUESTED)->count()));
+        $this->assertNotNull($export->active_key);
+    }
+
+    public function test_export_idempotency_key_replays_and_rejects_a_different_payload(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+        $this->loginAs($user, $membership, $tenant);
+
+        $query = $this->monthQuery();
+        $route = route('reports.exports.store', array_merge(['report' => ReportExport::TYPE_ATTENDANCE], $query));
+        $payload = [
+            'report' => ReportExport::TYPE_ATTENDANCE,
+            'format' => 'csv',
+            'idempotency_key' => 'export-replay-key',
+        ];
+
+        $this->post($route, $payload)->assertRedirect();
+        $export = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->firstOrFail());
+
+        $this->post($route, $payload)->assertRedirect(route('reports.exports.show', $export));
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => ReportExport::query()->withoutGlobalScopes()->count()));
+
+        $changed = $this->monthQuery();
+        $changed['date_from'] = CarbonImmutable::parse($changed['date_from'])->subMonthNoOverflow()->toDateString();
+        $changed['date_to'] = CarbonImmutable::parse($changed['date_to'])->subMonthNoOverflow()->toDateString();
+
+        $this->post(
+            route('reports.exports.store', array_merge(['report' => ReportExport::TYPE_ATTENDANCE], $changed)),
+            $payload,
+        )->assertStatus(409);
+
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => ReportExport::query()->withoutGlobalScopes()->count()));
+    }
+
+    public function test_active_key_is_cleared_after_generation_so_a_new_export_is_allowed(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+        $this->loginAs($user, $membership, $tenant);
+
+        $route = route('reports.exports.store', array_merge(
+            ['report' => ReportExport::TYPE_ATTENDANCE],
+            $this->monthQuery(),
+        ));
+        $payload = ['report' => ReportExport::TYPE_ATTENDANCE, 'format' => 'csv'];
+
+        $this->post($route, $payload)->assertRedirect();
+        $first = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->firstOrFail());
+
+        (new GenerateReportExportJob($first->id, $tenant->id))->handle(app(ReportExportService::class));
+
+        $first = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($first->id));
+        $this->assertSame(ReportExport::STATUS_SUCCEEDED, $first->status);
+        $this->assertNull($first->active_key);
+
+        $this->post($route, $payload)->assertRedirect();
+        $this->assertSame(2, TenantContext::runWithoutTenant(fn (): int => ReportExport::query()->withoutGlobalScopes()->count()));
+    }
+
+    public function test_stale_queued_export_is_reclaimed_so_a_new_request_can_proceed(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+
+        $filters = [
+            'date_from' => '2026-12-01',
+            'date_to' => '2026-12-31',
+            'org_unit_id' => null,
+            'status' => null,
+            'sort' => 'work_date',
+            'direction' => 'desc',
+            'per_page' => 25,
+        ];
+        $activeKey = ReportExportService::activeKey(
+            $tenant->id,
+            $membership->id,
+            ReportExport::TYPE_ATTENDANCE,
+            ReportFilters::hash(ReportExport::TYPE_ATTENDANCE, $filters),
+        );
+
+        $stale = $this->makeReportExport($tenant, $membership, [
+            'filters' => $filters,
+            'active_key' => $activeKey,
+            'created_at' => now()->subHours(2)->toDateTimeString(),
+            'updated_at' => now()->subHours(2)->toDateTimeString(),
+        ]);
+
+        $outcome = TenantContext::runForTenant(
+            $tenant->id,
+            fn (): array => app(ReportExportService::class)->request($membership, ReportExport::TYPE_ATTENDANCE, $filters),
+            $membership,
+            'Asia/Jakarta',
+        );
+
+        $this->assertFalse($outcome['replayed']);
+        $this->assertNotSame($stale->id, $outcome['export']->id);
+
+        $stale = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($stale->id));
+        $this->assertSame(ReportExport::STATUS_FAILED, $stale->status);
+        $this->assertNull($stale->active_key);
+        $this->assertSame(2, TenantContext::runWithoutTenant(fn (): int => ReportExport::query()->withoutGlobalScopes()->count()));
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => AuditEvent::query()
+            ->withoutGlobalScopes()->where('action', 'reports.export.stale_reclaimed')->count()));
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => OutboxEvent::query()
+            ->withoutGlobalScopes()->where('event_type', ReportExportService::EVENT_FAILED)->count()));
+    }
+
+    public function test_retry_reclaims_a_stale_queued_export_instead_of_conflicting(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$adminUser, $adminMembership] = $this->makeMember($tenant, 'Admin');
+        [, $owner] = $this->makeMember($tenant, 'Employee');
+
+        $export = $this->makeReportExport($tenant, $owner, [
+            'created_at' => now()->subHours(2)->toDateTimeString(),
+            'updated_at' => now()->subHours(2)->toDateTimeString(),
+        ]);
+
+        $this->loginAs($adminUser, $adminMembership, $tenant);
+        $this->post(route('reports.jobs.retry', $export))->assertRedirect(route('reports.exports.show', $export));
+
+        $export = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($export->id));
+        $this->assertSame(ReportExport::STATUS_QUEUED, $export->status);
+        $this->assertNotNull($export->active_key);
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => OutboxEvent::query()->withoutGlobalScopes()
+            ->where('event_type', ReportExportService::EVENT_REQUESTED)->count()));
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => AuditEvent::query()
+            ->withoutGlobalScopes()->where('action', 'reports.export.stale_reclaimed')->count()));
+    }
+
+    public function test_legacy_adoption_collapses_only_queued_duplicates_and_audits_them(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+
+        $filters = [
+            'date_from' => '2026-12-01',
+            'date_to' => '2026-12-31',
+            'org_unit_id' => null,
+            'status' => null,
+            'sort' => 'work_date',
+            'direction' => 'desc',
+            'per_page' => 25,
+        ];
+
+        $first = $this->makeReportExport($tenant, $membership, ['filters' => $filters]);
+        $second = $this->makeReportExport($tenant, $membership, ['filters' => $filters]);
+        $running = $this->makeReportExport($tenant, $membership, [
+            'filters' => $filters,
+            'status' => ReportExport::STATUS_RUNNING,
+        ]);
+
+        $outcome = TenantContext::runForTenant(
+            $tenant->id,
+            fn (): array => app(ReportExportService::class)->request($membership, ReportExport::TYPE_ATTENDANCE, $filters),
+            $membership,
+            'Asia/Jakarta',
+        );
+
+        $this->assertTrue($outcome['replayed']);
+        $this->assertContains($outcome['export']->id, [$first->id, $second->id]);
+
+        $first = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($first->id));
+        $second = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($second->id));
+        $running = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($running->id));
+
+        $this->assertSame(ReportExport::STATUS_RUNNING, $running->status);
+        $this->assertNull($running->active_key);
+        $this->assertSame(1, collect([$first, $second])->where('status', ReportExport::STATUS_FAILED)->count());
+        $this->assertSame(1, collect([$first, $second])->whereNotNull('active_key')->count());
+        $this->assertSame(1, TenantContext::runWithoutTenant(fn (): int => AuditEvent::query()
+            ->withoutGlobalScopes()->where('action', 'reports.export.duplicate_collapsed')->count()));
+    }
+
+    public function test_attendance_csv_streams_all_rows_across_employee_chunks(): void
+    {
+        Queue::fake();
+
+        $tenant = $this->makeTenant('Tenant Alpha');
+        [$user, $membership] = $this->makeMember($tenant, 'HR');
+        $shift = $this->makeShift($tenant);
+        $date = '2026-12-10';
+        $names = [];
+
+        // First chunk: 100 "Zulu" employees. Second chunk: 5 "Alpha" employees.
+        // Global employee_name sort must interleave chunks (Alpha first), and
+        // non-padded names prove a lexical order, not an id/chunk order.
+        for ($i = 0; $i < 100; $i++) {
+            $name = 'Zulu '.$i;
+            $names[] = $name;
+            $employee = $this->makeEmployee($tenant, sprintf('EMP-CSV-Z%03d', $i), $name);
+            $this->assignSchedule($tenant, $employee, $shift, $date);
+        }
+
+        for ($i = 0; $i < 5; $i++) {
+            $name = 'Alpha '.$i;
+            $names[] = $name;
+            $employee = $this->makeEmployee($tenant, sprintf('EMP-CSV-A%03d', $i), $name);
+            $this->assignSchedule($tenant, $employee, $shift, $date);
+        }
+
+        $export = $this->makeReportExport($tenant, $membership, [
+            'filters' => [
+                'date_from' => $date,
+                'date_to' => $date,
+                'org_unit_id' => null,
+                'status' => null,
+                'sort' => 'employee_name',
+                'direction' => 'asc',
+                'per_page' => 25,
+            ],
+        ]);
+
+        (new GenerateReportExportJob($export->id, $tenant->id))->handle(app(ReportExportService::class));
+
+        $export = TenantContext::runWithoutTenant(fn (): ReportExport => ReportExport::query()->withoutGlobalScopes()->findOrFail($export->id));
+        $file = TenantContext::runWithoutTenant(fn (): FileObject => FileObject::query()->withoutGlobalScopes()->findOrFail($export->file_id));
+        $content = Storage::disk($file->storage_disk)->get($file->storage_key);
+
+        $this->assertIsString($content);
+        $lines = array_values(array_filter(explode("\n", trim($content))));
+        $this->assertCount(106, $lines); // header + 105 employees across two chunks
+
+        $rows = array_map(static fn (string $line): array => str_getcsv($line), $lines);
+        $header = array_shift($rows);
+        $this->assertSame('employee_name', $header[1]);
+
+        $expected = $names;
+        usort($expected, static fn (string $left, string $right): int => strcasecmp($left, $right));
+        $this->assertSame($expected, array_map(static fn (array $row): string => (string) $row[1], $rows));
+        $this->assertSame('Alpha 0', $rows[0][1]);
     }
 }

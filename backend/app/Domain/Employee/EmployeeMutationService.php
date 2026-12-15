@@ -87,25 +87,46 @@ final class EmployeeMutationService
                 'version' => (int) $locked->version + 1,
             ])->save();
 
-            $private = EmployeePrivate::query()
-                ->where('employee_id', $locked->id)
-                ->first() ?? new EmployeePrivate;
+            // Private fields are written only when the caller was allowed to
+            // validate them (Form Request drops the keys without
+            // employee.view.private). Absent keys must preserve stored values,
+            // never null them out.
+            $privateColumns = [
+                'birth_date' => 'birth_date',
+                'birth_place' => 'birth_place',
+                'gender' => 'gender',
+                'marital_status' => 'marital_status',
+                'religion' => 'religion',
+                'nik' => 'nik_encrypted',
+                'npwp' => 'npwp_encrypted',
+                'phone' => 'phone',
+                'personal_email' => 'email',
+                'address' => 'address',
+            ];
+            $hasEmergency = array_key_exists('emergency_contact_name', $data)
+                || array_key_exists('emergency_contact_phone', $data);
+            $privateAttributes = [];
 
-            $private->forceFill([
-                'tenant_id' => $locked->tenant_id,
-                'employee_id' => $locked->id,
-                'birth_date' => $data['birth_date'] ?? null,
-                'birth_place' => $data['birth_place'] ?? null,
-                'gender' => $data['gender'] ?? null,
-                'marital_status' => $data['marital_status'] ?? null,
-                'religion' => $data['religion'] ?? null,
-                'nik_encrypted' => $data['nik'] ?? null,
-                'npwp_encrypted' => $data['npwp'] ?? null,
-                'phone' => $data['phone'] ?? null,
-                'email' => $data['personal_email'] ?? null,
-                'address' => $data['address'] ?? null,
-                'emergency_contact' => $this->emergencyArray($data),
-            ])->save();
+            foreach ($privateColumns as $key => $column) {
+                if (array_key_exists($key, $data)) {
+                    $privateAttributes[$column] = $data[$key];
+                }
+            }
+
+            if ($hasEmergency) {
+                $privateAttributes['emergency_contact'] = $this->emergencyArray($data);
+            }
+
+            if ($privateAttributes !== []) {
+                $private = EmployeePrivate::query()
+                    ->where('employee_id', $locked->id)
+                    ->first() ?? new EmployeePrivate;
+
+                $private->forceFill(array_merge([
+                    'tenant_id' => $locked->tenant_id,
+                    'employee_id' => $locked->id,
+                ], $privateAttributes))->save();
+            }
 
             $this->audit->recordSuccess(new AuditContext(
                 action: 'employee.update',

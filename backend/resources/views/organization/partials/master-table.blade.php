@@ -13,7 +13,79 @@
     $filterFields = $filterFields ?? [];
     $filterOptions = $filterOptions ?? [];
     $filtersAction = $filtersAction ?? null;
-    $listHref = url('/organization/' . ($master['key'] ?? ''));
+    $masterKey = (string) ($master['key'] ?? '');
+    $listHref = $listHref ?? ($masterKey !== ''
+        ? route('organization.masters.index', ['master' => $masterKey])
+        : url('/organization'));
+    $createHref = $masterKey !== ''
+        ? route('organization.masters.create', ['master' => $masterKey])
+        : url('/organization');
+
+    // The domain service returns flat master rows; the shared DataTable renders
+    // `cells` keyed by column. Normalise here so the partial is the only bridge
+    // between the two shapes (views never query).
+    $tableRows = [];
+
+    foreach ($rows as $row) {
+        if (! is_array($row)) {
+            continue;
+        }
+
+        if (isset($row['cells']) && is_array($row['cells'])) {
+            $tableRows[] = $row;
+            continue;
+        }
+
+        $cells = [];
+
+        foreach ($columns as $column) {
+            $key = $column['key'] ?? null;
+
+            if (! is_string($key)) {
+                continue;
+            }
+
+            $value = $row[$key] ?? null;
+
+            switch ($key) {
+                case 'code':
+                    $cells[$key] = ['text' => $value !== null ? (string) $value : '—'];
+                    break;
+                case 'name':
+                    $cells[$key] = ['text' => $value !== null ? (string) $value : '—'];
+                    break;
+                case 'type':
+                    $cells[$key] = ['text' => $value !== null && $value !== '' ? ucfirst((string) $value) : '—'];
+                    break;
+                case 'parent':
+                    $cells[$key] = ['text' => is_array($value) ? ($value['name'] ?? '—') : '—'];
+                    break;
+                case 'rank':
+                    $cells[$key] = ['text' => $value !== null && $value !== '' ? (string) $value : '—'];
+                    break;
+                case 'usage':
+                    $cells[$key] = ['text' => (string) (int) ($row['usage_count'] ?? 0)];
+                    break;
+                case 'status':
+                    $archived = ! empty($row['archived_at']);
+                    $cells[$key] = [
+                        'badge' => [
+                            'status' => $archived ? 'neutral' : 'success',
+                            'label' => $archived ? 'Diarsipkan' : 'Aktif',
+                        ],
+                    ];
+                    break;
+                default:
+                    $cells[$key] = ['text' => $value !== null ? (string) $value : '—'];
+            }
+        }
+
+        $tableRows[] = [
+            'id' => $row['id'] ?? null,
+            'cells' => $cells,
+            'actions' => is_array($row['actions'] ?? null) ? $row['actions'] : [],
+        ];
+    }
 @endphp
 
 <section class="flex flex-col gap-4" aria-labelledby="master-table-heading">
@@ -25,7 +97,7 @@
             </p>
         </div>
         @if ($can['manage'] ?? false)
-            <a href="{{ url('/organization/' . ($master['key'] ?? '') . '/create') }}" class="btn btn-primary btn-sm">
+            <a href="{{ $createHref }}" class="btn btn-primary btn-sm">
                 <x-icon name="plus" :size="16" />
                 Tambah {{ strtolower($master['label'] ?? 'master') }}
             </a>
@@ -42,7 +114,7 @@
 
     <x-data-table
         :columns="$columns"
-        :rows="$rows"
+        :rows="$tableRows"
         :pagination="$pagination"
         :loading="$loading"
         :error="$errorMessage"

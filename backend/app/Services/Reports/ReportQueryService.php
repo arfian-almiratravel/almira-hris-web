@@ -44,6 +44,20 @@ final class ReportQueryService
 
     public const STATUSES_ATTENDANCE = ['on_time', 'late', 'absent', 'incomplete', 'off'];
 
+    /**
+     * Employees loaded per attendance chunk. Keeps schedule/event memory bounded
+     * for tenant-wide reports with many employees (A12 scale).
+     */
+    private const ATTENDANCE_CHUNK = 100;
+
+    /**
+     * Hard cap on the number of rows an attendance page merge may retain. Deep
+     * `?page=N` requests are clamped to this window so a caller cannot force the
+     * previous O(n) materialisation (see `attendanceRows()`). Overridable through
+     * `reports.attendance_max_page_rows` to keep the bound testable.
+     */
+    public const ATTENDANCE_MAX_PAGE_ROWS = 2000;
+
     private const ATTENDANCE_STATUS_META = [
         'on_time' => ['tone' => 'success', 'label' => 'Tepat waktu'],
         'late' => ['tone' => 'warning', 'label' => 'Terlambat'],
@@ -125,9 +139,8 @@ final class ReportQueryService
         $rows = $data['rows'];
         $perPage = $data['per_page'];
         $page = $data['page'];
-        $total = count($rows);
-        $pageRows = array_slice($rows, ($page - 1) * $perPage, $perPage);
-        $summary = $this->attendanceSummary($rows, $data['date_from'], $data['date_to']);
+        $total = $data['total'];
+        $summary = $this->attendanceSummary($data['summary'], $data['date_from'], $data['date_to']);
         $activeFilters = $this->activeFilterCount($data['filters'], ['org_unit_id', 'status']);
 
         $export = $this->exportPanel($membership, ReportExport::TYPE_ATTENDANCE, $data['filters']);
@@ -146,16 +159,18 @@ final class ReportQueryService
             'summary' => $summary,
             'table' => [
                 'columns' => $this->attendanceColumns($data['filters']['sort'], $data['filters']['direction']),
-                'rows' => array_map(fn (array $row): array => $this->attendancePresentRow($row), $pageRows),
+                'rows' => array_map(fn (array $row): array => $this->attendancePresentRow($row), $rows),
                 'pagination' => [
                     'page' => $page,
-                    'pages' => max(1, (int) ceil($total / $perPage)),
+                    'pages' => $data['pages'],
                     'from' => $total === 0 ? null : (($page - 1) * $perPage) + 1,
                     'to' => $total === 0 ? null : min($page * $perPage, $total),
                     'total' => $total,
                 ],
                 'loading' => false,
                 'error' => null,
+                'page_capped' => $data['page_capped'],
+                'max_visible_rows' => $data['max_visible_rows'],
                 'empty' => $total === 0 ? $this->attendanceEmptyState($activeFilters) : null,
             ],
             'export' => $export,
@@ -286,8 +301,6 @@ final class ReportQueryService
                 ] : null,
             ],
             'export' => null,
-            'exportExpired' => false,
-            'permissionRevoked' => false,
             'can' => [
                 'retry' => $canRetry,
                 'view_jobs' => TenantContext::can($membership, 'report.job.view'),
@@ -298,69 +311,292 @@ final class ReportQueryService
     }
 
     /**
-     * @param  array<string, mixed>  $filters
-     * @return array{header: list<string>, rows: list<list<string>>}
+     * @return list<string>
      */
-    public function attendanceCsv(string $reportType, array $filters, Membership $membership): array
+    public function attendanceCsvHeader(): array
     {
-        $data = $this->attendanceRows($filters, $membership);
+        return ['employee_number', 'employee_name', 'work_date', 'shift', 'scheduled_in', 'scheduled_out', 'actual_in', 'actual_out', 'status', 'source'];
+    }
 
-        $rows = array_map(static fn (array $row): array => [
-            $row['employee_number'],
-            $row['employee_name'],
-            $row['work_date'],
-            $row['shift_name'],
-            $row['scheduled_in'],
-            $row['scheduled_out'],
-            $row['actual_in'],
-            $row['actual_out'],
-            self::ATTENDANCE_STATUS_META[$row['status']]['label'],
-            self::sourceLabel($row['source']),
-        ], $data['rows']);
+    /**
+     * Stream attendance CSV rows in the global sort order.
+     *
+     * Each employee chunk is already sorted; it is spilled to a temp run file,
+     * then a bounded k-way heap merge yields rows across chunks. Memory stays
+     * O(chunks + one row per run), not O(total rows).
+     *
+     * @param  array<string, mixed>  $filters
+     * @return \Generator<int, list<string>>
+     */
+    public function attendanceCsvChunks(array $filters, Membership $membership): \Generator
+    {
+        $context = $this->attendanceContext($filters, $membership);
+        $paths = [];
 
+        try {
+            foreach ($this->attendanceChunks($context) as $rows) {
+                if ($rows === []) {
+                    continue;
+                }
+
+                $records = [];
+
+                foreach ($rows as $row) {
+                    $records[] = $this->attendanceCsvRecord($row);
+                }
+
+                $paths[] = $this->writeCsvRun($records);
+            }
+
+            yield from $this->mergeCsvRuns($paths, $context['sort'], $context['direction']);
+        } finally {
+            foreach ($paths as $path) {
+                if (is_file($path)) {
+                    @unlink($path);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return array{cells: list<string>, employee_id: string, employee_name: string, status: string, work_date: string}
+     */
+    private function attendanceCsvRecord(array $row): array
+    {
         return [
-            'header' => ['employee_number', 'employee_name', 'work_date', 'shift', 'scheduled_in', 'scheduled_out', 'actual_in', 'actual_out', 'status', 'source'],
-            'rows' => $rows,
+            'employee_id' => (string) $row['employee']->id,
+            'employee_name' => (string) $row['employee_name'],
+            'status' => (string) $row['status'],
+            'work_date' => (string) $row['work_date'],
+            'cells' => [
+                (string) $row['employee_number'],
+                (string) $row['employee_name'],
+                (string) $row['work_date'],
+                (string) $row['shift_name'],
+                (string) $row['scheduled_in'],
+                (string) $row['scheduled_out'],
+                (string) $row['actual_in'],
+                (string) $row['actual_out'],
+                self::ATTENDANCE_STATUS_META[$row['status']]['label'],
+                self::sourceLabel($row['source']),
+            ],
         ];
+    }
+
+    /**
+     * @param  list<array{cells: list<string>, employee_id: string, employee_name: string, status: string, work_date: string}>  $records
+     */
+    private function writeCsvRun(array $records): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'almira-t15-run-');
+
+        if ($path === false) {
+            throw new \RuntimeException('Tidak dapat membuat berkas sementara ekspor laporan.');
+        }
+
+        $handle = fopen($path, 'wb');
+
+        if ($handle === false) {
+            @unlink($path);
+
+            throw new \RuntimeException('Tidak dapat membuka berkas sementara ekspor laporan.');
+        }
+
+        try {
+            foreach ($records as $record) {
+                fwrite($handle, json_encode($record, JSON_THROW_ON_ERROR)."\n");
+            }
+        } finally {
+            fclose($handle);
+        }
+
+        return $path;
+    }
+
+    /**
+     * @param  list<string>  $paths
+     * @return \Generator<int, list<string>>
+     */
+    private function mergeCsvRuns(array $paths, string $sort, string $direction): \Generator
+    {
+        $runs = [];
+
+        foreach ($paths as $path) {
+            $handle = fopen($path, 'rb');
+
+            if ($handle === false) {
+                continue;
+            }
+
+            $record = $this->readCsvRun($handle);
+
+            if ($record === null) {
+                fclose($handle);
+
+                continue;
+            }
+
+            $runs[] = ['handle' => $handle, 'record' => $record];
+        }
+
+        $heap = [];
+
+        $push = function (array $node) use (&$heap, $sort, $direction): void {
+            $heap[] = $node;
+            $index = count($heap) - 1;
+
+            while ($index > 0) {
+                $parent = intdiv($index - 1, 2);
+
+                if (self::compareCsvRecords($heap[$index]['record'], $heap[$parent]['record'], $sort, $direction) >= 0) {
+                    break;
+                }
+
+                [$heap[$index], $heap[$parent]] = [$heap[$parent], $heap[$index]];
+                $index = $parent;
+            }
+        };
+
+        $pop = function () use (&$heap, $sort, $direction): ?array {
+            if ($heap === []) {
+                return null;
+            }
+
+            $root = $heap[0];
+            $last = array_pop($heap);
+            $count = count($heap);
+
+            if ($count > 0) {
+                $heap[0] = $last;
+                $index = 0;
+
+                while (true) {
+                    $left = ($index * 2) + 1;
+                    $right = $left + 1;
+                    $smallest = $index;
+
+                    if ($left < $count && self::compareCsvRecords($heap[$left]['record'], $heap[$smallest]['record'], $sort, $direction) < 0) {
+                        $smallest = $left;
+                    }
+
+                    if ($right < $count && self::compareCsvRecords($heap[$right]['record'], $heap[$smallest]['record'], $sort, $direction) < 0) {
+                        $smallest = $right;
+                    }
+
+                    if ($smallest === $index) {
+                        break;
+                    }
+
+                    [$heap[$index], $heap[$smallest]] = [$heap[$smallest], $heap[$index]];
+                    $index = $smallest;
+                }
+            }
+
+            return $root;
+        };
+
+        try {
+            foreach ($runs as $run) {
+                $push($run);
+            }
+
+            while (($node = $pop()) !== null) {
+                yield $node['record']['cells'];
+
+                $next = $this->readCsvRun($node['handle']);
+
+                if ($next !== null) {
+                    $push(['handle' => $node['handle'], 'record' => $next]);
+                }
+            }
+        } finally {
+            foreach ($runs as $run) {
+                fclose($run['handle']);
+            }
+        }
+    }
+
+    /**
+     * @param  resource  $handle
+     * @return array{cells: list<string>, employee_id: string, employee_name: string, status: string, work_date: string}|null
+     */
+    private function readCsvRun($handle): ?array
+    {
+        $line = fgets($handle);
+
+        if (! is_string($line)) {
+            return null;
+        }
+
+        /** @var array{cells: list<string>, employee_id: string, employee_name: string, status: string, work_date: string} $record */
+        $record = json_decode(trim($line), true, 512, JSON_THROW_ON_ERROR);
+
+        return $record;
+    }
+
+    /**
+     * @param  array{employee_id: string, employee_name: string, status: string, work_date: string}  $left
+     * @param  array{employee_id: string, employee_name: string, status: string, work_date: string}  $right
+     */
+    private static function compareCsvRecords(array $left, array $right, string $sort, string $direction): int
+    {
+        return self::compareAttendanceValues(
+            $left['employee_name'],
+            $left['status'],
+            $left['work_date'],
+            $left['employee_id'],
+            $right['employee_name'],
+            $right['status'],
+            $right['work_date'],
+            $right['employee_id'],
+            $sort,
+            $direction,
+        );
     }
 
     /**
      * @param  array<string, mixed>  $filters
      * @return array{header: list<string>, rows: list<list<string>>}
      */
-    public function leaveCsv(array $filters, Membership $membership): array
+    /**
+     * @return list<string>
+     */
+    public function leaveCsvHeader(): array
+    {
+        return ['employee_number', 'employee_name', 'policy', 'start_date', 'end_date', 'quantity', 'unit', 'status', 'approval_status'];
+    }
+
+    /**
+     * Stream leave CSV rows so the export never builds the full row array.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return \Generator<int, list<string>>
+     */
+    public function leaveCsvRows(array $filters, Membership $membership): \Generator
     {
         $source = $this->leaveSourceQuery($filters, $membership);
         $query = $source['query'];
         $direction = $source['filters']['direction'];
 
-        $rows = [];
-
         // Export is always complete: never reuse the paginated view rows.
-        $query->orderBy('start_date', $direction)
-            ->orderBy('id')
-            ->chunk(500, function ($chunk) use (&$rows): void {
-                foreach ($chunk as $request) {
-                    $snapshot = $request->policySnapshot();
+        $query->orderBy('start_date', $direction)->orderBy('id');
 
-                    $rows[] = [
-                        (string) $request->employee->employee_number,
-                        (string) $request->employee->full_name,
-                        (string) ($snapshot['name'] ?? $request->policy->name),
-                        $request->start_date->toDateString(),
-                        $request->end_date->toDateString(),
-                        LeaveQuantity::human(LeaveQuantity::toMinor($request->quantity)),
-                        $request->unit,
-                        self::LEAVE_STATUS_META[$request->status]['label'] ?? ucfirst($request->status),
-                        $this->approvalBadge($request)['label'],
-                    ];
-                }
-            });
+        foreach ($query->lazy(500) as $request) {
+            $snapshot = $request->policySnapshot();
 
-        return [
-            'header' => ['employee_number', 'employee_name', 'policy', 'start_date', 'end_date', 'quantity', 'unit', 'status', 'approval_status'],
-            'rows' => $rows,
-        ];
+            yield [
+                (string) $request->employee->employee_number,
+                (string) $request->employee->full_name,
+                (string) ($snapshot['name'] ?? $request->policy->name),
+                $request->start_date->toDateString(),
+                $request->end_date->toDateString(),
+                LeaveQuantity::human(LeaveQuantity::toMinor($request->quantity)),
+                $request->unit,
+                self::LEAVE_STATUS_META[$request->status]['label'] ?? ucfirst($request->status),
+                $this->approvalBadge($request)['label'],
+            ];
+        }
     }
 
     /**
@@ -409,23 +645,75 @@ final class ReportQueryService
      * @param  array<string, mixed>  $filters
      * @return array{
      *     rows: list<array<string, mixed>>,
+     *     summary: array{total:int,on_time:int,late:int,absent:int,incomplete:int},
      *     filters: array<string, mixed>,
      *     scope: array{scope:string,label:string,employee_ids:list<string>|null},
      *     date_from: string,
      *     date_to: string,
      *     per_page: int,
-     *     page: int
+     *     page: int,
+     *     pages: int,
+     *     total: int,
+     *     page_capped: bool,
+     *     max_visible_rows: int
      * }
      */
     private function attendanceRows(array $filters, Membership $membership): array
     {
+        $context = $this->attendanceContext($filters, $membership);
+        $counts = $this->attendanceCounts($context);
+        $total = $counts['total'];
+        $perPage = $context['per_page'];
+        $maxPageRows = max($perPage, (int) config('reports.attendance_max_page_rows', self::ATTENDANCE_MAX_PAGE_ROWS));
+        $totalPages = max(1, (int) ceil($total / $perPage));
+        $maxPage = max(1, intdiv($maxPageRows, $perPage));
+        $pages = min($totalPages, $maxPage);
+        $pageCapped = $total > 0 && $totalPages > $pages;
+        $page = min(max(1, $context['page']), $pages);
+        $rows = $this->attendancePageRows($context, $page, $perPage);
+
+        return [
+            'rows' => $rows,
+            'summary' => $counts,
+            'filters' => [
+                'date_from' => $context['date_from'],
+                'date_to' => $context['date_to'],
+                'org_unit_id' => $context['org_unit_id'],
+                'status' => $context['status'],
+                'sort' => $context['sort'],
+                'direction' => $context['direction'],
+                'per_page' => $perPage,
+            ],
+            'scope' => $context['scope'],
+            'date_from' => $context['date_from'],
+            'date_to' => $context['date_to'],
+            'per_page' => $perPage,
+            'page' => $page,
+            'pages' => $pages,
+            'total' => $total,
+            'page_capped' => $pageCapped,
+            'max_visible_rows' => $pages * $perPage,
+        ];
+    }
+
+    /**
+     * Normalise the attendance filter set once; every chunk pass reuses it.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array{
+     *     date_from:string, date_to:string, org_unit_id:string|null, status:string|null,
+     *     sort:string, direction:string, per_page:int, page:int,
+     *     scope:array{scope:string,label:string,employee_ids:list<string>|null},
+     *     employee_ids:list<string>
+     * }
+     */
+    private function attendanceContext(array $filters, Membership $membership): array
+    {
         $timezone = AttendanceCalendar::timezone();
         $today = CarbonImmutable::now($timezone);
-        $monthStart = $today->startOfMonth()->toDateString();
-        $monthEnd = $today->endOfMonth()->toDateString();
 
-        $dateFrom = $this->stringOrNull($filters['date_from'] ?? null) ?? $monthStart;
-        $dateTo = $this->stringOrNull($filters['date_to'] ?? null) ?? $monthEnd;
+        $dateFrom = $this->stringOrNull($filters['date_from'] ?? null) ?? $today->startOfMonth()->toDateString();
+        $dateTo = $this->stringOrNull($filters['date_to'] ?? null) ?? $today->endOfMonth()->toDateString();
         $orgUnitId = $this->stringOrNull($filters['org_unit_id'] ?? null);
         $statusFilter = $this->stringOrNull($filters['status'] ?? null);
         $sort = $this->stringOrNull($filters['sort'] ?? null) ?? 'work_date';
@@ -439,22 +727,62 @@ final class ReportQueryService
 
         $scope = $this->scope->forMembership($membership);
         $employeeIds = $this->scope->employeeIdsForFilters($scope['employee_ids'], $orgUnitId);
-        $employees = $this->scope->employees($employeeIds);
+
+        return [
+            'date_from' => $dateFrom,
+            'date_to' => $dateTo,
+            'org_unit_id' => $orgUnitId,
+            'status' => $statusFilter,
+            'sort' => $sort,
+            'direction' => $direction,
+            'per_page' => $perPage,
+            'page' => $page,
+            'scope' => $scope,
+            'employee_ids' => $employeeIds,
+        ];
+    }
+
+    /**
+     * Stream rows in bounded employee chunks so schedules/events for the whole
+     * tenant are never resident at once. Each chunk is sorted independently;
+     * callers merge/page without keeping the full dataset in memory.
+     *
+     * @param  array{date_from:string,date_to:string,status:string|null,sort:string,direction:string,employee_ids:list<string>}  $context
+     * @return \Generator<int, list<array<string, mixed>>>
+     */
+    private function attendanceChunks(array $context): \Generator
+    {
+        foreach (array_chunk($context['employee_ids'], self::ATTENDANCE_CHUNK) as $employeeIds) {
+            yield $this->attendanceChunkRows($context, $employeeIds);
+        }
+    }
+
+    /**
+     * Build the rows for one employee chunk (sorted, status-filtered).
+     *
+     * @param  array{date_from:string,date_to:string,status:string|null,sort:string,direction:string}  $context
+     * @param  list<string>  $employeeIds
+     * @return list<array<string, mixed>>
+     */
+    private function attendanceChunkRows(array $context, array $employeeIds): array
+    {
+        if ($employeeIds === []) {
+            return [];
+        }
 
         $schedules = ScheduleAssignment::query()
-            ->whereDate('work_date', '>=', $dateFrom)
-            ->whereDate('work_date', '<=', $dateTo)
-            ->whereIn('employee_id', $employeeIds === [] ? [''] : $employeeIds)
+            ->whereDate('work_date', '>=', $context['date_from'])
+            ->whereDate('work_date', '<=', $context['date_to'])
+            ->whereIn('employee_id', $employeeIds)
             ->with('shift')
             ->get()
             ->keyBy(static fn (ScheduleAssignment $row): string => $row->employee_id.'|'.$row->work_date->toDateString());
 
-        $events = $this->events->effectiveEventsForRange($employeeIds, $dateFrom, $dateTo);
+        $events = $this->events->effectiveEventsForRange($employeeIds, $context['date_from'], $context['date_to']);
         $eventsByKey = [];
 
         foreach ($events as $event) {
-            $key = $event->employee_id.'|'.$event->work_date->toDateString();
-            $eventsByKey[$key][] = $event;
+            $eventsByKey[$event->employee_id.'|'.$event->work_date->toDateString()][] = $event;
         }
 
         $keys = [];
@@ -469,6 +797,11 @@ final class ReportQueryService
             $keys[$key] = true;
         }
 
+        if ($keys === []) {
+            return [];
+        }
+
+        $employees = $this->scope->employees($employeeIds);
         $rows = [];
 
         foreach (array_keys($keys) as $key) {
@@ -491,48 +824,81 @@ final class ReportQueryService
                 $eventsByKey[$key] ?? [],
             );
 
-            if ($statusFilter !== null && $row['status'] !== $statusFilter) {
+            if ($context['status'] !== null && $row['status'] !== $context['status']) {
                 continue;
             }
 
             $rows[] = $row;
         }
 
-        $rows = $this->sortAttendanceRows($rows, $sort, $direction);
-
-        return [
-            'rows' => $rows,
-            'filters' => [
-                'date_from' => $dateFrom,
-                'date_to' => $dateTo,
-                'org_unit_id' => $orgUnitId,
-                'status' => $statusFilter,
-                'sort' => $sort,
-                'direction' => $direction,
-                'per_page' => $perPage,
-            ],
-            'scope' => $scope,
-            'date_from' => $dateFrom,
-            'date_to' => $dateTo,
-            'per_page' => $perPage,
-            'page' => $page,
-        ];
+        return $this->sortAttendanceRows($rows, $context['sort'], $context['direction']);
     }
 
     /**
-     * @param  list<array<string, mixed>>  $rows
-     * @return array{total:int,on_time:int,late:int,absent:int,incomplete:int,period_label:string,timezone:string}
+     * Count rows + status totals without retaining rows.
+     *
+     * @param  array{date_from:string,date_to:string,status:string|null,sort:string,direction:string,employee_ids:list<string>}  $context
+     * @return array{total:int,on_time:int,late:int,absent:int,incomplete:int}
      */
-    private function attendanceSummary(array $rows, string $dateFrom, string $dateTo): array
+    private function attendanceCounts(array $context): array
     {
-        $counts = ['total' => count($rows), 'on_time' => 0, 'late' => 0, 'absent' => 0, 'incomplete' => 0];
+        $counts = ['total' => 0, 'on_time' => 0, 'late' => 0, 'absent' => 0, 'incomplete' => 0];
 
-        foreach ($rows as $row) {
-            if (array_key_exists($row['status'], $counts)) {
-                $counts[$row['status']]++;
+        foreach ($this->attendanceChunks($context) as $rows) {
+            foreach ($rows as $row) {
+                $counts['total']++;
+
+                if (array_key_exists($row['status'], $counts)) {
+                    $counts[$row['status']]++;
+                }
             }
         }
 
+        return $counts;
+    }
+
+    /**
+     * Select the requested page by merging sorted chunks, capped at the page
+     * window (offset + per_page). Memory stays bounded by the chunk size plus
+     * the visible window instead of the full tenant result set.
+     *
+     * @param  array{date_from:string,date_to:string,status:string|null,sort:string,direction:string,employee_ids:list<string>}  $context
+     * @return list<array<string, mixed>>
+     */
+    private function attendancePageRows(array $context, int $page, int $perPage): array
+    {
+        $offset = ($page - 1) * $perPage;
+        $needed = $offset + $perPage;
+        $buffer = [];
+
+        foreach ($this->attendanceChunks($context) as $rows) {
+            if ($rows === []) {
+                continue;
+            }
+
+            $buffer = array_merge($buffer, $rows);
+
+            if (count($buffer) > $needed) {
+                $buffer = $this->sortAttendanceRows($buffer, $context['sort'], $context['direction']);
+                $buffer = array_slice($buffer, 0, $needed);
+            }
+        }
+
+        if ($buffer === []) {
+            return [];
+        }
+
+        $buffer = $this->sortAttendanceRows($buffer, $context['sort'], $context['direction']);
+
+        return array_slice($buffer, $offset, $perPage);
+    }
+
+    /**
+     * @param  array{total:int,on_time:int,late:int,absent:int,incomplete:int}  $counts
+     * @return array{total:int,on_time:int,late:int,absent:int,incomplete:int,period_label:string,timezone:string}
+     */
+    private function attendanceSummary(array $counts, string $dateFrom, string $dateTo): array
+    {
         return [
             'total' => $counts['total'],
             'on_time' => $counts['on_time'],
@@ -606,21 +972,58 @@ final class ReportQueryService
      */
     private function sortAttendanceRows(array $rows, string $sort, string $direction): array
     {
-        usort($rows, static function (array $left, array $right) use ($sort, $direction): int {
-            $result = match ($sort) {
-                'employee_name' => strcasecmp($left['employee_name'], $right['employee_name']),
-                'status' => strcmp($left['status'], $right['status']),
-                default => strcmp($left['work_date'], $right['work_date']),
-            };
-
-            if ($result === 0) {
-                $result = strcmp($left['employee_name'], $right['employee_name']);
-            }
-
-            return $direction === 'desc' ? -$result : $result;
-        });
+        usort($rows, static fn (array $left, array $right): int => self::compareAttendanceValues(
+            (string) $left['employee_name'],
+            (string) $left['status'],
+            (string) $left['work_date'],
+            (string) $left['employee']->id,
+            (string) $right['employee_name'],
+            (string) $right['status'],
+            (string) $right['work_date'],
+            (string) $right['employee']->id,
+            $sort,
+            $direction,
+        ));
 
         return $rows;
+    }
+
+    /**
+     * Single comparator shared by the page merge, chunk sort, CSV k-way merge.
+     * Direction applies to the whole tuple; employee id + work_date break ties
+     * so the order is stable across chunks/passes.
+     */
+    private static function compareAttendanceValues(
+        string $leftName,
+        string $leftStatus,
+        string $leftDate,
+        string $leftId,
+        string $rightName,
+        string $rightStatus,
+        string $rightDate,
+        string $rightId,
+        string $sort,
+        string $direction,
+    ): int {
+        $result = match ($sort) {
+            'employee_name' => strcasecmp($leftName, $rightName),
+            'status' => strcmp($leftStatus, $rightStatus),
+            default => strcmp($leftDate, $rightDate),
+        };
+
+        if ($result === 0) {
+            $result = strcmp($leftName, $rightName);
+        }
+
+        if ($result === 0) {
+            $result = strcmp($leftId, $rightId);
+        }
+
+        if ($result === 0) {
+            $result = strcmp($leftDate, $rightDate);
+        }
+
+        return $direction === 'desc' ? -$result : $result;
     }
 
     /**
